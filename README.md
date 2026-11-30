@@ -54,6 +54,36 @@ Full methodology and engineering breakdown: [docs/BENCHMARKS.md](./docs/BENCHMAR
 
 ---
 
+## Build an X9 App in 15 Lines of Rust (`x9-sdk`)
+
+Serve a declarative binary `SXUI` interface, dynamic read routes, interactive writable actions, and BLAKE3 content-addressed blobs over mandatory `Noise_IK` encrypted UDP—with zero HTML, zero JavaScript, and zero TLS boilerplate:
+
+```rust
+use x9_sdk::*;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (app, banner_uri) = X9App::new("hello-x9")
+        .blob(b"Hello from BLAKE3 content-addressed storage!");
+
+    app.ui("/ui/index", |ui| {
+        let root = ui.add(NO_NODE, UiKind::StackV, style::FILL, "Hello X9", "", 0);
+        ui.add(root, UiKind::Text, style::BORDER, "Banner", &banner_uri, 0);
+        ui.add(root, UiKind::Button, style::ACCENT, "Greet", "/actions/greet", 1);
+    })
+    .route_read("/api/status", || b"online".to_vec())
+    .route_action("/actions/greet", |input| {
+        format!("Hello, {}!", String::from_utf8_lossy(input).trim()).into_bytes()
+    })
+    .serve("127.0.0.1:9000")
+    .await
+}
+```
+
+Run the full runnable example with `cargo run -p x9-sdk --example hello_x9`.
+
+---
+
 ## Hybrid URI Addressing
 
 Every resource on an X9 mesh uses one of four self-certifying or scoped URI families:
@@ -73,7 +103,7 @@ Every resource on an X9 mesh uses one of four self-certifying or scoped URI fami
   <img src="./assets/x9-architecture-map.jpg" alt="X9 Protocol Unified Mesh Architecture Map" width="100%" />
 </p>
 
-The workspace comprises **13 Rust crates** (with a `#![no_std]` microkernel-ready core) plus the **Kintsugi** browser frontend:
+The workspace comprises **14 Rust crates** (with a `#![no_std]` microkernel-ready core) plus the **Kintsugi** browser frontend:
 
 ### `#![no_std]` Microkernel Core
 | Crate | Purpose |
@@ -93,11 +123,12 @@ The workspace comprises **13 Rust crates** (with a `#![no_std]` microkernel-read
 | `crates/sxp-wasm` | Capability-sandboxed, fuel-metered `wasmi` runtime for `hash://` WASM applets & shaders. |
 | `crates/sxp-drive` | Local & mesh-backed synthetic filesystem mounts with live watch notifications. |
 
-### Daemons, CLI, Benchmarks & Browser
+### SDK, Daemons, CLI, Benchmarks & Browser
 | Component | Purpose |
 | :--- | :--- |
+| `crates/x9-sdk` | Ergonomic Rust SDK (`X9App`, `X9NodeHandle`) for building encrypted X9 applications with binary `SXUI`, dynamic routes, actions, and BLAKE3 blobs in ~15 lines. |
 | `crates/lugosid` | Reference X9 mesh daemon (`x9d`, alias `lugosid`) with UDP Noise transport, LAN gossip discovery, `SXUI` + WASM serving, and local HTTP/WS bridge (`:7980`). |
-| `crates/sxp-cli` | Command-line client (`x9`, alias `sxp`) for interactive shell sessions, RTT ping probes, namespace navigation, streaming, swarm transfers, peer gossip, and capability minting. |
+| `crates/sxp-cli` | Command-line client (`x9`, alias `sxp`) for the `x9 demo` showcase, interactive shell sessions, RTT ping probes, namespace navigation, streaming, swarm transfers, peer gossip, and capability minting. |
 | `crates/sxp-bench` | Reproducible release-mode benchmark suite comparing X9/SXP against plaintext HTTP/1.1. |
 | `kintsugi/` | **[Kintsugi](https://github.com/xirtus/kintsugi)** — Post-Apple Liquid Glass + Logic Noir native X9 mesh browser. See [kintsugi/README.md](./kintsugi/README.md). |
 
@@ -106,6 +137,12 @@ Protocol specification (RFC v1.0): [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md
 ---
 
 ## Quickstart
+
+### 0. Run the 1-Command Live Mesh Showcase (`x9 demo`)
+Spin up an in-process 2-node encrypted mesh (`Noise_IK` ping, 2-hop E2E `Noise_N` + `Noise_NNpsk0` onion read, Ed25519 STUN, and BLAKE3 `HashFetch`) in under 1 second:
+```bash
+cargo run -p sxp-cli --bin x9 -- demo
+```
 
 ### 1. Run Tests & Benchmarks
 ```bash
@@ -159,6 +196,8 @@ Open `http://localhost:5173` while `x9d` is running on `127.0.0.1:7980`, or visi
 
 - [Protocol Specification (RFC v1.0)](./docs/ARCHITECTURE.md)
 - [X9 vs. HTTP/1.1 Benchmarks](./docs/BENCHMARKS.md)
+- [Security Policy & Architecture](./SECURITY.md)
+- [Contributing Guide](./CONTRIBUTING.md)
 - [Kintsugi Mesh Browser](https://github.com/xirtus/kintsugi) ([local README](./kintsugi/README.md))
 
 ## License

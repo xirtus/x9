@@ -1001,6 +1001,7 @@ dependencies = [
  "sxp-transport",
  "sxp-wire",
  "tokio",
+ "x9-sdk",
 ]
 
 [[package]]
@@ -1324,6 +1325,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "x9-sdk"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "rand",
+ "sxp-blob",
+ "sxp-cap",
+ "sxp-ns",
+ "sxp-transport",
+ "sxp-ui",
+ "sxp-wire",
+ "tokio",
 ]
 
 [[package]]

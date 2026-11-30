@@ -11,6 +11,7 @@ members = [
     "crates/sxp-wasm",
     "crates/sxp-drive",
     "crates/sxp-sexos",
+    "crates/x9-sdk",
     "crates/lugosid",
     "crates/sxp-cli",
     "crates/sxp-bench",

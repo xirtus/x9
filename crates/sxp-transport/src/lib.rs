@@ -828,6 +828,9 @@ impl PushHandle {
 /// Maximum number of active onion return-route entries tracked per [`SxpUdpServer`].
 const MAX_ONION_ROUTES: usize = 4096;
 
+/// Maximum number of active NAT rendezvous peer registrations tracked per [`SxpUdpServer`].
+const MAX_RENDEZVOUS_PEERS: usize = 4096;
+
 /// Encrypted UDP + `Noise_IK` server for SXP frames.
 pub struct SxpUdpServer {
     socket: Arc<UdpSocket>,
@@ -840,14 +843,20 @@ pub struct SxpUdpServer {
 impl SxpUdpServer {
     /// Bind a UDP socket on `addr` using the provided Noise static [`Keypair`].
     pub async fn bind(addr: &str, keypair: Keypair) -> Result<Self, TransportError> {
-        let socket = Arc::new(UdpSocket::bind(addr).await?);
-        Ok(Self {
-            socket,
+        let socket = UdpSocket::bind(addr).await?;
+        Ok(Self::from_socket(socket, keypair))
+    }
+
+    /// Wrap an already-bound [`UdpSocket`] (for example, after NAT rendezvous and
+    /// [`nat::hole_punch_burst`]) as an encrypted [`SxpUdpServer`].
+    pub fn from_socket(socket: UdpSocket, keypair: Keypair) -> Self {
+        Self {
+            socket: Arc::new(socket),
             keypair,
             peer_registry: Arc::new(Mutex::new(HashMap::new())),
             pool: BufferPool::default(),
             signing_key: None,
-        })
+        }
     }
 
     /// Attach an Ed25519 [`ed25519_dalek::SigningKey`] so this server automatically
@@ -889,6 +898,8 @@ impl SxpUdpServer {
         let mut peers: HashMap<SocketAddr, PeerSession> = HashMap::new();
         let onion_routes: Arc<Mutex<HashMap<u64, SocketAddr>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let rendezvous_peers: Arc<Mutex<HashMap<[u8; 32], (SocketAddr, u64)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let mut rx_buf = PooledBuf::acquire(&self.pool, MAX_DATAGRAM_LEN);
         let mut hs_payload = [0u8; 256];
         let mut hs_resp = [0u8; 256];
@@ -900,7 +911,7 @@ impl SxpUdpServer {
             }
             let pkt = &rx_buf.buf[..n];
 
-            // Multiplex special 4-byte magic datagrams (STUN NAT traversal + Noise_N Onion routing)
+            // Multiplex special 4-byte magic datagrams (STUN/NAT rendezvous + Noise_N Onion routing)
             // on the same UDP socket with zero extra ports.
             if pkt.len() >= 4 {
                 if pkt[..4] == nat::NAT_MAGIC {
@@ -917,6 +928,34 @@ impl SxpUdpServer {
                         tokio::spawn(async move {
                             let _ = sock.send_to(&wire, peer_addr).await;
                         });
+                    } else if let Some(req) = nat::decode_punch_rendezvous(pkt) {
+                        let target_entry = {
+                            let mut map = rendezvous_peers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if map.len() >= MAX_RENDEZVOUS_PEERS
+                                && !map.contains_key(&req.requester_node_id)
+                            {
+                                map.clear();
+                            }
+                            map.insert(req.requester_node_id, (peer_addr, req.nonce));
+                            if req.requester_node_id != req.target_node_id {
+                                map.get(&req.target_node_id).copied()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((target_addr, target_nonce)) = target_entry {
+                            let offer_for_requester =
+                                nat::encode_punch_offer(target_addr, req.nonce);
+                            let offer_for_target =
+                                nat::encode_punch_offer(peer_addr, target_nonce);
+                            let sock = Arc::clone(&self.socket);
+                            tokio::spawn(async move {
+                                let _ = sock.send_to(&offer_for_requester, peer_addr).await;
+                                let _ = sock.send_to(&offer_for_target, target_addr).await;
+                            });
+                        }
                     }
                     continue;
                 }
@@ -946,13 +985,19 @@ impl SxpUdpServer {
                             }
                             Ok(onion::OnionPeel::Exit {
                                 circuit_id,
+                                reply_key,
                                 payload,
                             }) => {
                                 let mut resp_buf = PooledBuf::acquire(&pool, MAX_FRAME_LEN);
                                 if let Ok(resp_len) = handler(&payload, &mut resp_buf.buf) {
-                                    let reply =
-                                        onion::encode_onion_reply(circuit_id, &resp_buf.buf[..resp_len]);
-                                    let _ = sock.send_to(&reply, peer_addr).await;
+                                    if let Ok(sealed) = onion::seal_onion_reply(
+                                        &reply_key,
+                                        circuit_id,
+                                        &resp_buf.buf[..resp_len],
+                                    ) {
+                                        let reply = onion::encode_onion_reply(circuit_id, &sealed);
+                                        let _ = sock.send_to(&reply, peer_addr).await;
+                                    }
                                 }
                             }
                             Err(_) => {}
@@ -1146,13 +1191,26 @@ impl SxpUdpClient {
         server_pubkey: [u8; 32],
         local_keypair: Keypair,
     ) -> Result<Self, TransportError> {
-        Self::connect_inner(server_addr, server_pubkey, local_keypair, None).await
+        Self::connect_inner(None, server_addr, server_pubkey, local_keypair, None).await
+    }
+
+    /// Connect to `server_addr` over an already-bound [`UdpSocket`] (for example,
+    /// after NAT rendezvous and [`nat::hole_punch_burst`]) so encrypted SXP traffic
+    /// traverses the exact punched NAT pinhole.
+    pub async fn connect_with_socket(
+        socket: UdpSocket,
+        server_addr: SocketAddr,
+        server_pubkey: [u8; 32],
+    ) -> Result<Self, TransportError> {
+        let local_keypair = Keypair::generate()?;
+        Self::connect_inner(Some(socket), server_addr, server_pubkey, local_keypair, None).await
     }
 
     /// Reconnect using a previously exported [`SessionTicket`], reusing the authenticated
     /// local keypair and pre-seeding the [`RttEstimator`] with the cached `srtt_ms`.
     pub async fn connect_with_ticket(ticket: &SessionTicket) -> Result<Self, TransportError> {
         Self::connect_inner(
+            None,
             ticket.remote_addr,
             ticket.remote_pubkey,
             ticket.local_keypair.clone(),
@@ -1162,17 +1220,23 @@ impl SxpUdpClient {
     }
 
     async fn connect_inner(
+        existing_socket: Option<UdpSocket>,
         server_addr: SocketAddr,
         server_pubkey: [u8; 32],
         local_keypair: Keypair,
         cached_srtt_ms: Option<f64>,
     ) -> Result<Self, TransportError> {
-        let bind_addr = if server_addr.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
+        let socket = match existing_socket {
+            Some(sock) => sock,
+            None => {
+                let bind_addr = if server_addr.is_ipv6() {
+                    "[::]:0"
+                } else {
+                    "0.0.0.0:0"
+                };
+                UdpSocket::bind(bind_addr).await?
+            }
         };
-        let socket = UdpSocket::bind(bind_addr).await?;
         socket.connect(server_addr).await?;
 
         let builder = snow::Builder::new(NOISE_PATTERN.parse()?);
@@ -1190,116 +1254,126 @@ impl SxpUdpClient {
 
         for attempt in 0..DEFAULT_MAX_RETRIES {
             let hs_start = Instant::now();
+            let attempt_deadline = hs_start + DEFAULT_TIMEOUT;
             socket.send(&init_pkt[..1 + msg1_len]).await?;
-            match tokio::time::timeout(DEFAULT_TIMEOUT, socket.recv(&mut rx_buf)).await {
-                Ok(Ok(n)) if n > 1 && rx_buf[0] == TAG_HANDSHAKE_RESP => {
-                    let hs_rtt = hs_start.elapsed();
-                    initiator.read_message(&rx_buf[1..n], &mut payload_buf)?;
-                    let transport = Arc::new(initiator.into_stateless_transport_mode()?);
-                    let socket = Arc::new(socket);
-                    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
-                        Arc::new(Mutex::new(HashMap::new()));
-                    let (push_tx, _) = broadcast::channel(PUSH_CHANNEL_CAPACITY);
-                    let mut rtt_est = match cached_srtt_ms {
-                        Some(seed_ms) => RttEstimator::with_seed_ms(seed_ms),
-                        None => RttEstimator::new(),
-                    };
-                    if attempt == 0 {
-                        rtt_est.update(hs_rtt);
-                    }
-                    let rtt = Arc::new(Mutex::new(rtt_est));
-                    let pool = BufferPool::default();
-                    let mtu_profile = AtomicU8::new(MtuProfile::for_addr(server_addr) as u8);
+            loop {
+                let remaining = attempt_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, socket.recv(&mut rx_buf)).await {
+                    Ok(Ok(n)) if n > 1 && rx_buf[0] == TAG_HANDSHAKE_RESP => {
+                        let hs_rtt = hs_start.elapsed();
+                        initiator.read_message(&rx_buf[1..n], &mut payload_buf)?;
+                        let transport = Arc::new(initiator.into_stateless_transport_mode()?);
+                        let socket = Arc::new(socket);
+                        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
+                            Arc::new(Mutex::new(HashMap::new()));
+                        let (push_tx, _) = broadcast::channel(PUSH_CHANNEL_CAPACITY);
+                        let mut rtt_est = match cached_srtt_ms {
+                            Some(seed_ms) => RttEstimator::with_seed_ms(seed_ms),
+                            None => RttEstimator::new(),
+                        };
+                        if attempt == 0 {
+                            rtt_est.update(hs_rtt);
+                        }
+                        let rtt = Arc::new(Mutex::new(rtt_est));
+                        let pool = BufferPool::default();
+                        let mtu_profile = AtomicU8::new(MtuProfile::for_addr(server_addr) as u8);
 
-                    let rx_socket = Arc::clone(&socket);
-                    let rx_transport = Arc::clone(&transport);
-                    let rx_pending = Arc::clone(&pending);
-                    let rx_push_tx = push_tx.clone();
-                    let rx_pool = pool.clone();
-                    let rx_task = tokio::spawn(async move {
-                        let mut rx_buf = PooledBuf::acquire(&rx_pool, MAX_DATAGRAM_LEN);
-                        let mut partials: HashMap<u32, PartialMessage> = HashMap::new();
-                        let mut replay = ReplayWindow::new();
+                        let rx_socket = Arc::clone(&socket);
+                        let rx_transport = Arc::clone(&transport);
+                        let rx_pending = Arc::clone(&pending);
+                        let rx_push_tx = push_tx.clone();
+                        let rx_pool = pool.clone();
+                        let rx_task = tokio::spawn(async move {
+                            let mut rx_buf = PooledBuf::acquire(&rx_pool, MAX_DATAGRAM_LEN);
+                            let mut partials: HashMap<u32, PartialMessage> = HashMap::new();
+                            let mut replay = ReplayWindow::new();
 
-                        loop {
-                            let Ok(n) = rx_socket.recv(&mut rx_buf.buf).await else {
-                                break;
-                            };
-                            if n == 0 || rx_buf.buf[0] != TAG_DATA {
-                                continue;
-                            }
-                            let Ok((resp_msg_id, frag_idx, frag_total, plaintext)) =
-                                decrypt_fragment(
-                                    &rx_transport,
-                                    &mut replay,
-                                    &rx_buf.buf[..n],
-                                    &rx_pool,
-                                )
-                            else {
-                                continue;
-                            };
-
-                            let complete_frame = if frag_total == 1 {
-                                Some(plaintext)
-                            } else {
-                                if partials.len() > 64 && !partials.contains_key(&resp_msg_id) {
-                                    clear_partials(&mut partials, &rx_pool);
+                            loop {
+                                let Ok(n) = rx_socket.recv(&mut rx_buf.buf).await else {
+                                    break;
+                                };
+                                if n == 0 || rx_buf.buf[0] != TAG_DATA {
+                                    continue;
                                 }
-                                let entry = partials
-                                    .entry(resp_msg_id)
-                                    .or_insert_with(|| PartialMessage::new(frag_total));
-                                let done = entry.insert(frag_idx, plaintext, &rx_pool);
-                                if done.is_some() {
-                                    partials.remove(&resp_msg_id);
-                                }
-                                done
-                            };
+                                let Ok((resp_msg_id, frag_idx, frag_total, plaintext)) =
+                                    decrypt_fragment(
+                                        &rx_transport,
+                                        &mut replay,
+                                        &rx_buf.buf[..n],
+                                        &rx_pool,
+                                    )
+                                else {
+                                    continue;
+                                };
 
-                            if let Some(frame) = complete_frame {
-                                if frame.len() >= FRAME_HEADER_LEN
-                                    && (frame[5] & sxp_wire::flags::STREAM_PUSH) != 0
-                                {
-                                    let _ = rx_push_tx.send(frame);
-                                } else if let Ok(seq) = extract_frame_seq(&frame) {
-                                    let tx = {
-                                        let mut map =
-                                            rx_pending.lock().unwrap_or_else(|e| e.into_inner());
-                                        map.remove(&seq)
-                                    };
-                                    if let Some(tx) = tx {
-                                        let _ = tx.send(frame);
+                                let complete_frame = if frag_total == 1 {
+                                    Some(plaintext)
+                                } else {
+                                    if partials.len() > 64 && !partials.contains_key(&resp_msg_id) {
+                                        clear_partials(&mut partials, &rx_pool);
+                                    }
+                                    let entry = partials
+                                        .entry(resp_msg_id)
+                                        .or_insert_with(|| PartialMessage::new(frag_total));
+                                    let done = entry.insert(frag_idx, plaintext, &rx_pool);
+                                    if done.is_some() {
+                                        partials.remove(&resp_msg_id);
+                                    }
+                                    done
+                                };
+
+                                if let Some(frame) = complete_frame {
+                                    if frame.len() >= FRAME_HEADER_LEN
+                                        && (frame[5] & sxp_wire::flags::STREAM_PUSH) != 0
+                                    {
+                                        let _ = rx_push_tx.send(frame);
+                                    } else if let Ok(seq) = extract_frame_seq(&frame) {
+                                        let tx = {
+                                            let mut map = rx_pending
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            map.remove(&seq)
+                                        };
+                                        if let Some(tx) = tx {
+                                            let _ = tx.send(frame);
+                                        } else {
+                                            rx_pool.release(frame);
+                                        }
                                     } else {
                                         rx_pool.release(frame);
                                     }
-                                } else {
-                                    rx_pool.release(frame);
                                 }
                             }
-                        }
-                    });
+                        });
 
-                    return Ok(Self {
-                        socket,
-                        remote_addr: server_addr,
-                        remote_pubkey: server_pubkey,
-                        local_keypair,
-                        transport,
-                        next_send_nonce: AtomicU64::new(0),
-                        next_msg_id: AtomicU32::new(1),
-                        pending,
-                        push_tx,
-                        rtt,
-                        pool,
-                        mtu_profile,
-                        rx_task,
-                        timeout_override: None,
-                        max_retries: DEFAULT_MAX_RETRIES,
-                    });
+                        return Ok(Self {
+                            socket,
+                            remote_addr: server_addr,
+                            remote_pubkey: server_pubkey,
+                            local_keypair,
+                            transport,
+                            next_send_nonce: AtomicU64::new(0),
+                            next_msg_id: AtomicU32::new(1),
+                            pending,
+                            push_tx,
+                            rtt,
+                            pool,
+                            mtu_profile,
+                            rx_task,
+                            timeout_override: None,
+                            max_retries: DEFAULT_MAX_RETRIES,
+                        });
+                    }
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(e)) => return Err(TransportError::Io(e)),
+                    Err(_) => break,
                 }
-                Ok(Ok(_)) => continue,
-                Ok(Err(e)) => return Err(TransportError::Io(e)),
-                Err(_) if attempt + 1 < DEFAULT_MAX_RETRIES => continue,
-                Err(_) => return Err(TransportError::Timeout),
+            }
+            if attempt + 1 >= DEFAULT_MAX_RETRIES {
+                return Err(TransportError::Timeout);
             }
         }
 
@@ -2790,5 +2864,257 @@ mod tests {
         assert_ne!(stun.observed_addr.port(), 0);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_udp_onion_reply_is_opaque_to_relay_and_rejects_bit_flip() {
+        use std::sync::atomic::AtomicBool;
+        use sxp_wire::payload::{ReadReq, WalkReq};
+
+        let secret_body = b"ultra-confidential-onion-reply-payload";
+
+        // Exit server hosting the secret file.
+        let exit_kp = Keypair::generate().unwrap();
+        let exit_pub = exit_kp.public;
+        let exit_server = SxpUdpServer::bind("127.0.0.1:0", exit_kp).await.unwrap();
+        let exit_addr = exit_server.local_addr().unwrap();
+
+        let mut ns = MemNamespace::new();
+        ns.insert("/vault/secret", secret_body.to_vec());
+        let cap = CapToken::mint(NodeId([9u8; 32]), NodeId::ANY, Rights::ALL, 0, 0, "/").unwrap();
+        let session = Arc::new(Mutex::new(Session::new(cap, ns)));
+        let exit_handle = tokio::spawn(async move {
+            let _ = exit_server
+                .serve(move |req, resp| {
+                    let mut s = session.lock().unwrap();
+                    s.dispatch(req, resp, 100)
+                })
+                .await;
+        });
+
+        // Eavesdropping intermediate relay that captures raw X9OR wire bytes and
+        // optionally flips 1 bit in the X9OR reply to verify AEAD tamper rejection.
+        let relay_kp = Keypair::generate().unwrap();
+        let relay_pub = relay_kp.public;
+        let relay_priv = relay_kp.private;
+        let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+
+        let captured_x9or: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let tamper_mode = Arc::new(AtomicBool::new(false));
+        let relay_captured = Arc::clone(&captured_x9or);
+        let relay_tamper = Arc::clone(&tamper_mode);
+        let relay_handle = tokio::spawn(async move {
+            let mut routes: HashMap<u64, SocketAddr> = HashMap::new();
+            let mut buf = vec![0u8; 65_535];
+            loop {
+                let Ok((n, from)) = relay_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let pkt = &buf[..n];
+                if pkt.len() >= 4 && pkt[..4] == onion::ONION_MAGIC {
+                    if let Ok(onion::OnionPeel::Forward {
+                        circuit_id,
+                        next_hop,
+                        inner_packet,
+                    }) = onion::peel_onion(&relay_priv, pkt)
+                    {
+                        routes.insert(circuit_id, from);
+                        let _ = relay_sock.send_to(&inner_packet, next_hop).await;
+                    }
+                } else if pkt.len() >= 4 && pkt[..4] == onion::ONION_REPLY_MAGIC {
+                    if let Some((circuit_id, _)) = onion::decode_onion_reply(pkt) {
+                        let mut reply_wire = pkt.to_vec();
+                        relay_captured.lock().unwrap().push(reply_wire.clone());
+                        if relay_tamper.load(Ordering::SeqCst) {
+                            let last = reply_wire.len() - 1;
+                            reply_wire[last] ^= 0x01;
+                        }
+                        if let Some(&client_addr) = routes.get(&circuit_id) {
+                            let _ = relay_sock.send_to(&reply_wire, client_addr).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut req_buf = [0u8; 256];
+        let mut walk_buf = [0u8; 64];
+        let walk_len = WalkReq {
+            new_fid: 1,
+            path: "/vault/secret",
+        }
+        .encode(&mut walk_buf)
+        .unwrap();
+        let mut read_buf = [0u8; ReadReq::ENCODED_LEN];
+        ReadReq {
+            offset: 0,
+            max_len: 1024,
+        }
+        .encode(&mut read_buf)
+        .unwrap();
+        let mut fw = FrameWriter::new(&mut req_buf, 1, 77, 0, 0).unwrap();
+        fw.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+            .unwrap()
+            .push_op(Opcode::Read, 1, Status::Ok, &read_buf)
+            .unwrap()
+            .push_op(Opcode::Clunk, 1, Status::Ok, &[])
+            .unwrap();
+        let req_len = fw.finish().unwrap();
+
+        let hops = vec![
+            onion::OnionHop {
+                addr: relay_addr,
+                noise_pubkey: relay_pub,
+            },
+            onion::OnionHop {
+                addr: exit_addr,
+                noise_pubkey: exit_pub,
+            },
+        ];
+
+        // 1. Legitimate 2-hop request succeeds and returns decrypted plaintext.
+        let resp_bytes = onion::send_via_onion(&hops, &req_buf[..req_len])
+            .await
+            .unwrap();
+        let view = FrameView::parse_and_validate(&resp_bytes).unwrap();
+        let ops: Vec<_> = view.ops().collect();
+        assert_eq!(ops[1].body, secret_body);
+
+        // Verify the intermediate relay NEVER saw the plaintext response inside X9OR.
+        {
+            let captured = captured_x9or.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(&captured[0][..4], &onion::ONION_REPLY_MAGIC);
+            assert!(
+                !captured[0]
+                    .windows(secret_body.len())
+                    .any(|w| w == secret_body),
+                "intermediate relay must never see plaintext response on the wire"
+            );
+        }
+
+        // 2. Flipping 1 bit in X9OR at the relay must be rejected by AEAD authentication.
+        tamper_mode.store(true, Ordering::SeqCst);
+        let tampered_res = onion::send_via_onion(&hops, &req_buf[..req_len]).await;
+        assert!(
+            tampered_res.is_err(),
+            "bit-flipped X9OR reply must be rejected with TransportError"
+        );
+
+        relay_handle.abort();
+        exit_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_udp_nat_rendezvous_hole_punch_and_encrypted_sxp_exchange() {
+        use sxp_wire::payload::{ReadReq, WalkReq};
+
+        // 1. Start a seed SxpUdpServer that coordinates PunchOffer NAT rendezvous.
+        let seed_kp = Keypair::generate().unwrap();
+        let seed_server = SxpUdpServer::bind("127.0.0.1:0", seed_kp).await.unwrap();
+        let seed_addr = seed_server.local_addr().unwrap();
+        let seed_handle = tokio::spawn(async move {
+            let _ = seed_server
+                .serve(|_req, _resp| Err(WireError::BufferTooSmall))
+                .await;
+        });
+
+        // 2. Peer A and Peer B bind their own UDP sockets and register with the seed.
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let node_id_a = [0xA1u8; 32];
+        let node_id_b = [0xB2u8; 32];
+
+        let (peer_b_seen_by_a, peer_a_seen_by_b) = tokio::join!(
+            nat::rendezvous_with_seed(
+                &sock_a,
+                seed_addr,
+                node_id_a,
+                node_id_b,
+                Duration::from_secs(3),
+            ),
+            nat::rendezvous_with_seed(
+                &sock_b,
+                seed_addr,
+                node_id_b,
+                node_id_a,
+                Duration::from_secs(3),
+            ),
+        );
+        let peer_b_addr = peer_b_seen_by_a.unwrap();
+        let peer_a_addr = peer_a_seen_by_b.unwrap();
+        assert_eq!(peer_b_addr, addr_b);
+        assert_eq!(peer_a_addr, addr_a);
+
+        // 3. Both peers execute a simultaneous UDP hole-punch burst toward each other.
+        let (punch_a, punch_b) = tokio::join!(
+            nat::hole_punch_burst(&sock_a, peer_b_addr, 3, Duration::from_millis(5)),
+            nat::hole_punch_burst(&sock_b, peer_a_addr, 3, Duration::from_millis(5)),
+        );
+        punch_a.unwrap();
+        punch_b.unwrap();
+
+        // 4. Peer A promotes its punched UDP socket to an encrypted SxpUdpServer,
+        //    and Peer B connects over its punched UDP socket using SxpUdpClient.
+        let peer_a_kp = Keypair::generate().unwrap();
+        let peer_a_pub = peer_a_kp.public;
+        let peer_a_server = SxpUdpServer::from_socket(sock_a, peer_a_kp);
+
+        let mut ns = MemNamespace::new();
+        ns.insert("/p2p/greeting", b"direct-over-punched-nat".to_vec());
+        let cap = CapToken::mint(NodeId(node_id_a), NodeId::ANY, Rights::ALL, 0, 0, "/").unwrap();
+        let session = Arc::new(Mutex::new(Session::new(cap, ns)));
+        let peer_a_handle = tokio::spawn(async move {
+            let _ = peer_a_server
+                .serve(move |req, resp| {
+                    let mut s = session.lock().unwrap();
+                    s.dispatch(req, resp, 100)
+                })
+                .await;
+        });
+
+        let client_b = SxpUdpClient::connect_with_socket(sock_b, peer_a_addr, peer_a_pub)
+            .await
+            .unwrap();
+
+        // 5. Exchange a real encrypted Noise_IK SXP frame (Walk + Read + Clunk).
+        let mut req_buf = [0u8; 256];
+        let mut walk_buf = [0u8; 64];
+        let walk_len = WalkReq {
+            new_fid: 1,
+            path: "/p2p/greeting",
+        }
+        .encode(&mut walk_buf)
+        .unwrap();
+        let mut read_buf = [0u8; ReadReq::ENCODED_LEN];
+        ReadReq {
+            offset: 0,
+            max_len: 1024,
+        }
+        .encode(&mut read_buf)
+        .unwrap();
+        let mut fw = FrameWriter::new(&mut req_buf, 0x9001, 1, 0, 0).unwrap();
+        fw.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+            .unwrap()
+            .push_op(Opcode::Read, 1, Status::Ok, &read_buf)
+            .unwrap()
+            .push_op(Opcode::Clunk, 1, Status::Ok, &[])
+            .unwrap();
+        let req_len = fw.finish().unwrap();
+
+        let resp_bytes = client_b.send_frame(&req_buf[..req_len]).await.unwrap();
+        let view = FrameView::parse_and_validate(&resp_bytes).unwrap();
+        let ops: Vec<_> = view.ops().collect();
+        assert_eq!(ops.len(), 3);
+        assert_eq!(Status::from_u16(ops[0].header.status), Status::Ok);
+        assert_eq!(Status::from_u16(ops[1].header.status), Status::Ok);
+        assert_eq!(ops[1].body, b"direct-over-punched-nat");
+
+        peer_a_handle.abort();
+        seed_handle.abort();
     }
 }

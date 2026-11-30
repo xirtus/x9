@@ -40,6 +40,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Run a self-contained 2-node encrypted X9 mesh showcase (Noise_IK, 2-hop Onion, Ed25519 STUN, BLAKE3 HashFetch)
+    Demo,
     /// Measure encrypted UDP+Noise_IK RTT via pipelined Walk(/telemetry/uptime)+Stat+Clunk probes
     Ping {
         /// Remote node UDP address (e.g. 127.0.0.1:7978)
@@ -958,11 +960,160 @@ async fn run_shell(
     Ok(())
 }
 
+async fn run_demo() -> Result<(), Box<dyn std::error::Error>> {
+    use x9_sdk::{style, UiKind, X9App, NO_NODE};
+
+    let demo_start = Instant::now();
+    let blob_payload: &[u8] =
+        b"X9 Protocol: zero-copy Noise_IK + BLAKE3 content-addressed mesh payload (0 HTML, 0 JS).";
+
+    // 1. Spin up an in-process 2-node encrypted mesh on 127.0.0.1:0
+    let relay_handle = X9App::new("x9-demo-relay")
+        .route_read("/api/role", || b"entry-relay".to_vec())
+        .build_server();
+    let relay_pubkey = relay_handle.noise_pubkey();
+    let relay_node_id = relay_handle.node_id();
+    let (relay_addr, relay_task) = relay_handle.spawn_udp("127.0.0.1:0").await?;
+
+    let (exit_app, blob_uri) = X9App::new("x9-demo-exit").blob(blob_payload);
+    let exit_handle = exit_app
+        .ui("/ui/index", |ui| {
+            let root = ui.add(NO_NODE, UiKind::StackV, style::FILL, "X9 Live Mesh Demo", "", 0);
+            ui.add(root, UiKind::Metric, style::MONO, "Status", "/api/status", 0);
+            ui.add(root, UiKind::Text, style::BORDER, "Asset", &blob_uri, 0);
+            ui.add(
+                root,
+                UiKind::Button,
+                style::ACCENT,
+                "Greet",
+                "/actions/greet",
+                1,
+            );
+        })
+        .route_read("/api/status", || {
+            b"online | Noise_IK + 64-bit ReplayWindow + BufferPool".to_vec()
+        })
+        .route_action("/actions/greet", |input| {
+            let who = String::from_utf8_lossy(input);
+            format!("Hello, {}!", who.trim()).into_bytes()
+        })
+        .build_server();
+    let exit_pubkey = exit_handle.noise_pubkey();
+    let exit_node_id = exit_handle.node_id();
+    let (exit_addr, exit_task) = exit_handle.spawn_udp("127.0.0.1:0").await?;
+
+    println!("========================================================================");
+    println!("  X9 Protocol — Live 2-Node Encrypted Mesh Showcase (`x9 demo`)");
+    println!("========================================================================");
+    println!(
+        "  Entry Relay : udp://{relay_addr}  (node={}..)",
+        &encode_hex(&relay_node_id.0)[..16]
+    );
+    println!(
+        "  Exit Node   : udp://{exit_addr}  (node={}..)",
+        &encode_hex(&exit_node_id.0)[..16]
+    );
+    println!("------------------------------------------------------------------------");
+
+    // Check 1: 0-Hop Encrypted Noise_IK Ping (+ SXUI & action verification)
+    let client = Arc::new(SxpUdpClient::connect(exit_addr, exit_pubkey).await?);
+    let t1 = Instant::now();
+    let status_bytes = walk_read_clunk(&client, 1, "/api/status").await?;
+    let ping_rtt_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
+    let ui_bytes = walk_read_clunk(&client, 2, "/ui/index").await?;
+    let _ = walk_write_clunk(&client, 3, "/actions/greet", b"X9").await?;
+    let greet_out = walk_read_clunk(&client, 4, "/actions/greet/out").await?;
+    println!(
+        "  [1/4] 0-Hop Encrypted Noise_IK Ping\n        \
+         OK  rtt={ping_rtt_us:.1} µs  |  BufferPool + 64-bit ReplayWindow active\n        \
+         /api/status -> \"{}\"\n        \
+         /ui/index   -> {} B binary SXUI  |  /actions/greet -> \"{}\"",
+        String::from_utf8_lossy(&status_bytes),
+        ui_bytes.len(),
+        String::from_utf8_lossy(&greet_out),
+    );
+
+    // Check 2: 2-Hop E2E Encrypted Onion Read (Client -> Relay -> Exit -> Relay -> Client)
+    let hops = [
+        OnionHop {
+            addr: relay_addr,
+            noise_pubkey: relay_pubkey,
+        },
+        OnionHop {
+            addr: exit_addr,
+            noise_pubkey: exit_pubkey,
+        },
+    ];
+    let t2 = Instant::now();
+    let onion_bytes = walk_read_clunk_range_onion(&hops, 1, "/api/status", 0, 4096).await?;
+    let onion_rtt_us = t2.elapsed().as_secs_f64() * 1_000_000.0;
+    if onion_bytes != status_bytes {
+        relay_task.abort();
+        exit_task.abort();
+        return Err("2-hop onion response did not match direct /api/status payload".into());
+    }
+    println!(
+        "  [2/4] 2-Hop E2E Encrypted Onion Read (Client -> Relay -> Exit -> Relay -> Client)\n        \
+         OK  rtt={onion_rtt_us:.1} µs  |  Noise_N forward + Noise_NNpsk0 E2E return verified\n        \
+         payload     -> {} B decrypted end-to-end (opaque to Entry Relay)",
+        onion_bytes.len(),
+    );
+
+    // Check 3: Ed25519-Signed STUN Reflexive Discovery
+    let t3 = Instant::now();
+    let stun_resp = query_stun(relay_addr).await?;
+    let stun_rtt_us = t3.elapsed().as_secs_f64() * 1_000_000.0;
+    if stun_resp.responder_node_id != relay_node_id.0 {
+        relay_task.abort();
+        exit_task.abort();
+        return Err("STUN responder_node_id did not match Entry Relay Ed25519 identity".into());
+    }
+    println!(
+        "  [3/4] Ed25519-Signed STUN Reflexive Discovery\n        \
+         OK  rtt={stun_rtt_us:.1} µs  |  VerifyingKey::verify_strict passed\n        \
+         observed    -> {}  (signed by relay {}..)",
+        stun_resp.observed_addr,
+        &encode_hex(&stun_resp.responder_node_id)[..16],
+    );
+
+    // Check 4: BLAKE3 Content-Addressed HashFetch
+    let digest = parse_hash_uri(&blob_uri)
+        .ok_or_else(|| format!("invalid demo blob URI: {blob_uri}"))?;
+    let t4 = Instant::now();
+    let fetched = fetch_blob_parallel(&[Arc::clone(&client)], digest, 4).await?;
+    let fetch_rtt_us = t4.elapsed().as_secs_f64() * 1_000_000.0;
+    if !verify_blob(&digest, &fetched) || fetched != blob_payload {
+        relay_task.abort();
+        exit_task.abort();
+        return Err("BLAKE3 HashFetch integrity verification failed".into());
+    }
+    println!(
+        "  [4/4] BLAKE3 Content-Addressed HashFetch\n        \
+         OK  rtt={fetch_rtt_us:.1} µs  |  {} B fetched & BLAKE3 digest verified\n        \
+         uri         -> hash://blake3:{}..",
+        fetched.len(),
+        &encode_hex(&digest)[..32],
+    );
+
+    relay_task.abort();
+    exit_task.abort();
+
+    let total_ms = demo_start.elapsed().as_secs_f64() * 1_000.0;
+    println!("------------------------------------------------------------------------");
+    println!("  All 4 live encrypted mesh checks passed in {total_ms:.2} ms.");
+    println!("========================================================================");
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Demo => {
+            run_demo().await?;
+        }
         Commands::Ping {
             addr,
             pubkey_hex,
@@ -1708,5 +1859,11 @@ mod tests {
         assert_eq!(stats.avg_us, 30.0);
         assert_eq!(stats.p99_us, 50.0);
         assert_eq!(stats.max_us, 50.0);
+    }
+
+    #[test]
+    fn cli_parses_demo_subcommand() {
+        let parsed = Cli::try_parse_from(["x9", "demo"]).unwrap();
+        assert!(matches!(parsed.command, Commands::Demo));
     }
 }

@@ -32,8 +32,15 @@ pub const ONION_MAGIC: [u8; 4] = *b"X9ON";
 /// 4-byte magic prefix identifying a return-path SXP onion reply (`"X9OR"`).
 pub const ONION_REPLY_MAGIC: [u8; 4] = *b"X9OR";
 
-/// One-way 0-RTT Noise pattern used for each stateless onion layer.
+/// One-way 0-RTT Noise pattern used for each stateless forward onion layer.
 pub const ONION_NOISE_PATTERN: &str = "Noise_N_25519_ChaChaPoly_BLAKE2s";
+
+/// 0-RTT PSK-authenticated Noise pattern used for end-to-end encrypted `X9OR` return-path replies.
+///
+/// The exit node seals the response with the per-circuit `reply_key` (PSK) and `circuit_id`
+/// bound in the Noise prologue, producing a 48-byte overhead (`e` ephemeral key + Poly1305 tag)
+/// that is completely opaque to all intermediate relays.
+pub const ONION_REPLY_NOISE_PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
 
 /// Cryptographic overhead added by each `Noise_N` layer:
 /// 32-byte ephemeral X25519 public key + 16-byte ChaCha20-Poly1305 tag.
@@ -92,6 +99,15 @@ impl OnionCircuit {
     pub fn wrap(&self, payload: &[u8]) -> Result<Vec<u8>, TransportError> {
         wrap_onion(&self.hops, self.circuit_id, payload)
     }
+
+    /// Wrap `payload` in layered `Noise_N` encryption and return `(packet, reply_key)`
+    /// for end-to-end encrypted `X9OR` return-path replies.
+    pub fn wrap_with_reply_key(
+        &self,
+        payload: &[u8],
+    ) -> Result<(Vec<u8>, [u8; 32]), TransportError> {
+        wrap_onion_with_reply_key(&self.hops, self.circuit_id, payload)
+    }
 }
 
 /// Result of peeling one `Noise_N` onion layer at a relay.
@@ -103,31 +119,41 @@ pub enum OnionPeel {
         next_hop: SocketAddr,
         inner_packet: Vec<u8>,
     },
-    /// Exit relay instruction: deliver the decrypted raw SXP9 `payload`.
-    Exit { circuit_id: u64, payload: Vec<u8> },
+    /// Exit relay instruction: deliver the decrypted raw SXP9 `payload` and seal
+    /// the return-path `X9OR` response end-to-end using `reply_key`.
+    Exit {
+        circuit_id: u64,
+        reply_key: [u8; 32],
+        payload: Vec<u8>,
+    },
 }
 
-/// Wrap `payload` into a multi-hop `Noise_N` onion packet targeting `hops`.
+/// Wrap `payload` into a multi-hop `Noise_N` onion packet targeting `hops`,
+/// embedding a freshly generated 32-byte per-circuit `reply_key` inside the
+/// innermost Exit layer for end-to-end encrypted `X9OR` return-path replies.
 ///
 /// Layers are sealed from the innermost Exit hop (`hops[hops.len() - 1]`) outward
-/// to the Entry hop (`hops[0]`). The returned packet begins with [`ONION_MAGIC`]
-/// and is ready to transmit to `hops[0].addr`.
-pub fn wrap_onion(
+/// to the Entry hop (`hops[0]`). Returns `(packet, reply_key)` where `packet`
+/// begins with [`ONION_MAGIC`] and is ready to transmit to `hops[0].addr`.
+pub fn wrap_onion_with_reply_key(
     hops: &[OnionHop],
     circuit_id: u64,
     payload: &[u8],
-) -> Result<Vec<u8>, TransportError> {
+) -> Result<(Vec<u8>, [u8; 32]), TransportError> {
     if hops.is_empty() {
         return Err(TransportError::Protocol(
             "onion circuit requires at least one hop".to_owned(),
         ));
     }
 
-    // Innermost layer: Exit (kind = 0x02 | circuit_id: u64 LE | payload)
+    let reply_key = crate::Keypair::generate()?.private;
+
+    // Innermost layer: Exit (kind = 0x02 | circuit_id: u64 LE | reply_key: 32B | payload)
     let exit_hop = &hops[hops.len() - 1];
-    let mut exit_plain = Vec::with_capacity(1 + 8 + payload.len());
+    let mut exit_plain = Vec::with_capacity(1 + 8 + 32 + payload.len());
     exit_plain.push(ONION_KIND_EXIT);
     exit_plain.extend_from_slice(&circuit_id.to_le_bytes());
+    exit_plain.extend_from_slice(&reply_key);
     exit_plain.extend_from_slice(payload);
 
     let mut current_packet = seal_layer(&exit_hop.noise_pubkey, &exit_plain)?;
@@ -148,7 +174,20 @@ pub fn wrap_onion(
         current_packet = seal_layer(&hops[idx].noise_pubkey, &forward_plain)?;
     }
 
-    Ok(current_packet)
+    Ok((current_packet, reply_key))
+}
+
+/// Wrap `payload` into a multi-hop `Noise_N` onion packet targeting `hops`.
+///
+/// Layers are sealed from the innermost Exit hop (`hops[hops.len() - 1]`) outward
+/// to the Entry hop (`hops[0]`). The returned packet begins with [`ONION_MAGIC`]
+/// and is ready to transmit to `hops[0].addr`.
+pub fn wrap_onion(
+    hops: &[OnionHop],
+    circuit_id: u64,
+    payload: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    wrap_onion_with_reply_key(hops, circuit_id, payload).map(|(pkt, _)| pkt)
 }
 
 /// Peel one `Noise_N` onion layer using `relay_private_key`.
@@ -213,14 +252,84 @@ pub fn peel_onion(
                 inner_packet,
             })
         }
-        ONION_KIND_EXIT => Ok(OnionPeel::Exit {
-            circuit_id,
-            payload: plaintext[9..].to_vec(),
-        }),
+        ONION_KIND_EXIT => {
+            if plaintext.len() < 1 + 8 + 32 {
+                return Err(TransportError::Protocol(
+                    "decrypted onion exit layer is truncated".to_owned(),
+                ));
+            }
+            let mut reply_key = [0u8; 32];
+            reply_key.copy_from_slice(&plaintext[9..41]);
+            Ok(OnionPeel::Exit {
+                circuit_id,
+                reply_key,
+                payload: plaintext[41..].to_vec(),
+            })
+        }
         other => Err(TransportError::Protocol(format!(
             "unknown onion layer kind: 0x{other:02x}"
         ))),
     }
+}
+
+/// Seal a return-path onion reply payload end-to-end using `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s`
+/// keyed with `reply_key` and bound to `circuit_id` via the Noise prologue.
+///
+/// The returned ciphertext (ephemeral X25519 pubkey + ChaCha20-Poly1305 AEAD ciphertext/tag)
+/// is opaque to all intermediate relays and rejects any bit-flip or `circuit_id` substitution.
+pub fn seal_onion_reply(
+    reply_key: &[u8; 32],
+    circuit_id: u64,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    let cipher_capacity = plaintext
+        .len()
+        .checked_add(ONION_LAYER_OVERHEAD)
+        .ok_or_else(|| TransportError::Protocol("onion reply length overflow".to_owned()))?;
+    if cipher_capacity > MAX_NOISE_MSG_LEN {
+        return Err(TransportError::Protocol(format!(
+            "onion reply size ({cipher_capacity} bytes) exceeds Noise limit ({MAX_NOISE_MSG_LEN})"
+        )));
+    }
+
+    let mut initiator = snow::Builder::new(ONION_REPLY_NOISE_PATTERN.parse()?)
+        .prologue(&circuit_id.to_le_bytes())
+        .psk(0, reply_key)
+        .build_initiator()?;
+
+    let mut out = vec![0u8; cipher_capacity];
+    let written = initiator.write_message(plaintext, &mut out)?;
+    out.truncate(written);
+    Ok(out)
+}
+
+/// Authenticate and decrypt an end-to-end sealed return-path onion reply using `reply_key`
+/// and `circuit_id` (bound in the Noise prologue).
+pub fn open_onion_reply(
+    reply_key: &[u8; 32],
+    circuit_id: u64,
+    sealed: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    if sealed.len() < ONION_LAYER_OVERHEAD {
+        return Err(TransportError::Protocol(
+            "sealed onion reply too short".to_owned(),
+        ));
+    }
+    if sealed.len() > MAX_NOISE_MSG_LEN {
+        return Err(TransportError::Protocol(
+            "sealed onion reply exceeds maximum Noise message size".to_owned(),
+        ));
+    }
+
+    let mut responder = snow::Builder::new(ONION_REPLY_NOISE_PATTERN.parse()?)
+        .prologue(&circuit_id.to_le_bytes())
+        .psk(0, reply_key)
+        .build_responder()?;
+
+    let mut plaintext = vec![0u8; sealed.len()];
+    let plain_len = responder.read_message(sealed, &mut plaintext)?;
+    plaintext.truncate(plain_len);
+    Ok(plaintext)
 }
 
 /// Encode a lightweight onion reply envelope (`[ONION_REPLY_MAGIC][circuit_id: 8B LE][payload]`).
@@ -244,7 +353,7 @@ pub fn decode_onion_reply(packet: &[u8]) -> Option<(u64, &[u8])> {
 }
 
 /// Send a raw SXP9 `payload` through a multi-hop `Noise_N` onion circuit over UDP
-/// and await the matching `X9OR` return-path reply (3-second timeout).
+/// and await + decrypt the matching end-to-end encrypted `X9OR` return-path reply (3-second timeout).
 pub async fn send_via_onion(hops: &[OnionHop], payload: &[u8]) -> Result<Vec<u8>, TransportError> {
     let entry = hops.first().ok_or_else(|| {
         TransportError::Protocol("onion circuit requires at least one hop".to_owned())
@@ -259,7 +368,7 @@ pub async fn send_via_onion(hops: &[OnionHop], payload: &[u8]) -> Result<Vec<u8>
 
     let seq = NEXT_CIRCUIT_SEED.fetch_add(1, Ordering::Relaxed);
     let circuit_id = RandomState::new().hash_one(seq);
-    let packet = wrap_onion(hops, circuit_id, payload)?;
+    let (packet, reply_key) = wrap_onion_with_reply_key(hops, circuit_id, payload)?;
     socket.send_to(&packet, entry.addr).await?;
 
     let deadline = Instant::now() + ONION_CLIENT_TIMEOUT;
@@ -273,7 +382,7 @@ pub async fn send_via_onion(hops: &[OnionHop], payload: &[u8]) -> Result<Vec<u8>
             Ok(Ok((n, _from))) => {
                 if let Some((cid, body)) = decode_onion_reply(&rx_buf[..n]) {
                     if cid == circuit_id {
-                        return Ok(body.to_vec());
+                        return open_onion_reply(&reply_key, circuit_id, body);
                     }
                 }
             }
@@ -395,7 +504,7 @@ mod tests {
 
         assert_eq!(circuit.entry_addr(), Some(entry_addr));
 
-        let pkt_for_entry = circuit.wrap(payload).unwrap();
+        let (pkt_for_entry, expected_reply_key) = circuit.wrap_with_reply_key(payload).unwrap();
         assert_eq!(&pkt_for_entry[..4], &ONION_MAGIC);
 
         // Middle and Exit cannot peel Entry's outer layer.
@@ -443,13 +552,15 @@ mod tests {
             OnionPeel::Exit { .. } => panic!("middle hop must peel as Forward"),
         };
 
-        // Hop 3 (Exit) recovers the exact original SXP payload.
+        // Hop 3 (Exit) recovers the exact original SXP payload and per-circuit reply_key.
         match peel_onion(&exit_kp.private, &pkt_for_exit).unwrap() {
             OnionPeel::Exit {
                 circuit_id: cid,
+                reply_key,
                 payload: recovered,
             } => {
                 assert_eq!(cid, circuit_id);
+                assert_eq!(reply_key, expected_reply_key);
                 assert_eq!(recovered, payload);
             }
             OnionPeel::Forward { .. } => panic!("exit hop must peel as Exit"),
@@ -504,5 +615,47 @@ mod tests {
         assert_eq!(cid, 99);
         assert_eq!(body, b"reply-frame");
         assert!(decode_onion_reply(b"NOPE12345678").is_none());
+    }
+
+    #[test]
+    fn onion_reply_e2e_hides_plaintext_and_rejects_tamper() {
+        let reply_key = Keypair::generate().unwrap().private;
+        let circuit_id = 0x1234_5678_9ABC_DEF0u64;
+        let secret_reply = b"TOP-SECRET-SXP9-RETURN-PAYLOAD-9876543210";
+
+        let sealed = seal_onion_reply(&reply_key, circuit_id, secret_reply).unwrap();
+        let wire = encode_onion_reply(circuit_id, &sealed);
+        assert_eq!(&wire[..4], &ONION_REPLY_MAGIC);
+
+        // Intermediate relays only see X9OR + circuit_id + opaque ciphertext:
+        // plaintext MUST NOT appear anywhere on the wire.
+        assert!(
+            !wire.windows(secret_reply.len()).any(|w| w == secret_reply),
+            "X9OR wire bytes must not contain plaintext response"
+        );
+
+        let (cid, body) = decode_onion_reply(&wire).unwrap();
+        assert_eq!(cid, circuit_id);
+        let opened = open_onion_reply(&reply_key, cid, body).unwrap();
+        assert_eq!(opened, secret_reply);
+
+        // Flipping 1 bit in ephemeral key, ciphertext, or Poly1305 tag must fail AEAD check.
+        for bit_idx in [0usize, 15, 32, sealed.len() / 2, sealed.len() - 1] {
+            let mut tampered = sealed.clone();
+            tampered[bit_idx] ^= 0x01;
+            assert!(
+                open_onion_reply(&reply_key, circuit_id, &tampered).is_err(),
+                "flipping bit at offset {bit_idx} must be rejected"
+            );
+        }
+
+        // Mismatched circuit_id (prologue binding) or wrong reply_key must fail.
+        assert!(open_onion_reply(&reply_key, circuit_id ^ 1, &sealed).is_err());
+        let mut wrong_key = reply_key;
+        wrong_key[0] ^= 0x80;
+        assert!(open_onion_reply(&wrong_key, circuit_id, &sealed).is_err());
+
+        // Truncated sealed payload must fail.
+        assert!(open_onion_reply(&reply_key, circuit_id, &sealed[..16]).is_err());
     }
 }

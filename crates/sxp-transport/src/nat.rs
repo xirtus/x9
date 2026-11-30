@@ -32,6 +32,10 @@ const IP_KIND_V6: u8 = 6;
 /// Wire length of a `StunRequest` or `PunchPing` datagram: `magic(4) + kind(1) + nonce(8)`.
 const NONCE_MSG_LEN: usize = 4 + 1 + 8;
 
+/// Wire length of a `PunchOffer` rendezvous registration datagram:
+/// `magic(4) + kind(1) + nonce(8) + requester_node_id(32) + target_node_id(32)`.
+const PUNCH_RENDEZVOUS_LEN: usize = 4 + 1 + 8 + 32 + 32;
+
 /// Fixed overhead of a `StunResponse` excluding the variable-length IP bytes:
 /// `magic(4) + kind(1) + nonce(8) + ip_kind(1) + port(2) + responder_node_id(32) + timestamp(8) + signature(64)`.
 const STUN_RESP_BASE_LEN: usize = 4 + 1 + 8 + 1 + 2 + 32 + 8 + 64;
@@ -190,6 +194,101 @@ pub fn decode_and_verify_stun_response(
         timestamp,
         signature,
     })
+}
+
+/// Rendezvous registration sent via `NatMsgKind::PunchOffer` (`X9NP` + `3`) to a seed
+/// server so two NAT-ed peers can discover each other's observed reflexive endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PunchRendezvous {
+    /// Caller-generated coordination nonce echoed back in the seed's `PunchOffer` reply.
+    pub nonce: u64,
+    /// 32-byte identity (`node_id`) of the registering peer.
+    pub requester_node_id: [u8; 32],
+    /// 32-byte identity (`node_id`) of the target peer to hole-punch with.
+    pub target_node_id: [u8; 32],
+}
+
+/// Encode a `PunchOffer` rendezvous registration datagram for a seed server.
+pub fn encode_punch_rendezvous(req: &PunchRendezvous) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PUNCH_RENDEZVOUS_LEN);
+    out.extend_from_slice(&NAT_MAGIC);
+    out.push(NatMsgKind::PunchOffer as u8);
+    out.extend_from_slice(&req.nonce.to_le_bytes());
+    out.extend_from_slice(&req.requester_node_id);
+    out.extend_from_slice(&req.target_node_id);
+    out
+}
+
+/// Decode a `PunchOffer` rendezvous registration datagram, returning [`PunchRendezvous`] if valid.
+pub fn decode_punch_rendezvous(bytes: &[u8]) -> Option<PunchRendezvous> {
+    if bytes.len() != PUNCH_RENDEZVOUS_LEN
+        || bytes[..4] != NAT_MAGIC
+        || bytes[4] != NatMsgKind::PunchOffer as u8
+    {
+        return None;
+    }
+    let nonce = u64::from_le_bytes([
+        bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12],
+    ]);
+    let mut requester_node_id = [0u8; 32];
+    requester_node_id.copy_from_slice(&bytes[13..45]);
+    let mut target_node_id = [0u8; 32];
+    target_node_id.copy_from_slice(&bytes[45..77]);
+    Some(PunchRendezvous {
+        nonce,
+        requester_node_id,
+        target_node_id,
+    })
+}
+
+/// Register `requester_node_id` with a seed server at `seed_addr` using `socket` and wait
+/// for the seed to pair us with `target_node_id`, returning `target_node_id`'s observed
+/// reflexive [`SocketAddr`].
+///
+/// Using the caller's own `socket` ensures the seed observes the exact NAT-mapped endpoint
+/// that will subsequently be used for [`hole_punch_burst`] and encrypted SXP traffic.
+pub async fn rendezvous_with_seed(
+    socket: &UdpSocket,
+    seed_addr: SocketAddr,
+    requester_node_id: [u8; 32],
+    target_node_id: [u8; 32],
+    timeout: Duration,
+) -> Result<SocketAddr, TransportError> {
+    let seq = NEXT_STUN_SEED.fetch_add(1, Ordering::Relaxed);
+    let nonce = RandomState::new().hash_one(seq);
+    let req = encode_punch_rendezvous(&PunchRendezvous {
+        nonce,
+        requester_node_id,
+        target_node_id,
+    });
+    socket.send_to(&req, seed_addr).await?;
+
+    let deadline = Instant::now() + timeout;
+    let resend_interval = Duration::from_millis(250);
+    let mut rx_buf = [0u8; 512];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TransportError::Timeout);
+        }
+        let step = remaining.min(resend_interval);
+        match tokio::time::timeout(step, socket.recv_from(&mut rx_buf)).await {
+            Ok(Ok((n, _from))) => {
+                if let Some((peer_addr, resp_nonce)) = decode_punch_offer(&rx_buf[..n]) {
+                    if resp_nonce == nonce {
+                        return Ok(peer_addr);
+                    }
+                }
+            }
+            Ok(Err(e)) => return Err(TransportError::Io(e)),
+            Err(_) => {
+                if Instant::now() >= deadline {
+                    return Err(TransportError::Timeout);
+                }
+                socket.send_to(&req, seed_addr).await?;
+            }
+        }
+    }
 }
 
 /// Encode a `PunchOffer` signaling datagram advertising `peer_addr` and coordination `nonce`.
@@ -450,6 +549,16 @@ mod tests {
         let addr: SocketAddr = "192.0.2.55:9090".parse().unwrap();
         let offer = encode_punch_offer(addr, 77);
         assert_eq!(decode_punch_offer(&offer), Some((addr, 77)));
+        assert_eq!(decode_punch_rendezvous(&offer), None);
+
+        let rendezvous = PunchRendezvous {
+            nonce: 0x1122_3344_5566_7788,
+            requester_node_id: [0xAA; 32],
+            target_node_id: [0xBB; 32],
+        };
+        let encoded_rv = encode_punch_rendezvous(&rendezvous);
+        assert_eq!(decode_punch_rendezvous(&encoded_rv), Some(rendezvous));
+        assert_eq!(decode_punch_offer(&encoded_rv), None);
 
         let ping = encode_punch_ping(88);
         assert_eq!(decode_punch_ping(&ping), Some(88));
