@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.xirtus.x9d</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/x9d</string>
+        <string>--name</string>
+        <string>macbook</string>
+        <string>--data-dir</string>
+        <string>/Users/USER/Library/Application Support/x9</string>
+        <string>--udp-bind</string>
+        <string>0.0.0.0:7978</string>
+        <string>--ws-bind</string>
+        <string>127.0.0.1:7979</string>
+        <string>--http-bridge</string>
+        <string>127.0.0.1:7980</string>
+        <!-- Optional WAN/Headscale seed peer(s):
+        <string>--seed</string>
+        <string>100.64.0.1:7978:&lt;64-hex-pubkey&gt;</string>
+        -->
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/USER/Library/Logs/x9/x9d.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/USER/Library/Logs/x9/x9d.err.log</string>
+</dict>
+</plist>

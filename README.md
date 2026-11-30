@@ -143,6 +143,14 @@ Protocol specification (RFC v1.0): [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md
 
 ## Quickstart
 
+### Install (`x9d` & `x9`)
+Install prebuilt release binaries (with SHA-256 verification and automatic Cargo fallback):
+```sh
+curl -fsSL https://raw.githubusercontent.com/xirtus/x9/main/install.sh | sh
+```
+
+Deploying across a multi-node Headscale / WAN fleet (`systemd` & `launchd`)? See the **[Fleet Deployment Kit](./deploy/README.md)**.
+
 ### 0. Run the 1-Command Live Mesh Showcase (`x9 demo`)
 Spin up an in-process 2-node encrypted mesh (`Noise_IK` ping, 2-hop E2E `Noise_N` + `Noise_NNpsk0` onion read, Ed25519 STUN, and BLAKE3 `HashFetch`) in under 1 second:
 ```bash
@@ -209,6 +217,7 @@ Open `http://localhost:5173` while `x9d` is running on `127.0.0.1:7980`, or visi
 
 ## Documentation
 
+- [Fleet Deployment Kit (systemd & launchd)](./deploy/README.md)
 - [Protocol Specification (RFC v1.0)](./docs/ARCHITECTURE.md)
 - [X9 vs. HTTP/1.1 Benchmarks](./docs/BENCHMARKS.md)
 - [Security Policy & Architecture](./SECURITY.md)
