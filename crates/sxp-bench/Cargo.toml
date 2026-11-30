@@ -1,0 +1,21 @@
+[package]
+name = "sxp-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Head-to-head release-mode benchmark suite comparing X9/SXP against HTTP/1.1"
+
+[[bin]]
+name = "sxp-bench"
+path = "src/main.rs"
+
+[dependencies]
+sxp-wire.workspace = true
+sxp-cap.workspace = true
+sxp-ns.workspace = true
+sxp-blob.workspace = true
+sxp-transport.workspace = true
+sxp-ui.workspace = true
+tokio.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true

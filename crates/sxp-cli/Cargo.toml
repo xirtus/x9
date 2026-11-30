@@ -1,0 +1,20 @@
+[package]
+name = "sxp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SXP command-line tool (replaces curl, 9p, and ipfs)"
+
+[[bin]]
+name = "sxp"
+path = "src/main.rs"
+
+[dependencies]
+sxp-wire.workspace = true
+sxp-cap.workspace = true
+sxp-blob.workspace = true
+sxp-transport.workspace = true
+ed25519-dalek.workspace = true
+tokio.workspace = true
+clap.workspace = true
+rand.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "sxp-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Encrypted UDP + Noise_IK_25519_ChaChaPoly_BLAKE2s transport for SXP"
+
+[dependencies]
+ed25519-dalek.workspace = true
+sxp-blob.workspace = true
+sxp-wire.workspace = true
+snow.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+sxp-cap.workspace = true
+sxp-ns.workspace = true

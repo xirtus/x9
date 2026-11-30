@@ -1,0 +1,13 @@
+[package]
+name = "sxp-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tier-2 capability-sandboxed Wasm app host runtime for Lugosi and SXP"
+
+[dependencies]
+sxp-cap = { workspace = true }
+sxp-ns = { workspace = true }
+sxp-ui = { workspace = true }
+sxp-blob = { workspace = true }
+wasmi = { workspace = true }

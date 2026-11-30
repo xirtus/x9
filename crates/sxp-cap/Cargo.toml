@@ -1,0 +1,10 @@
+[package]
+name = "sxp-cap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hybrid URIs (hash://, live://, cap://, sex://), self-certifying NodeId, and attenuated CapToken for SXP"
+
+[dependencies]
+blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }

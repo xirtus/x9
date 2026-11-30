@@ -1,0 +1,11 @@
+[package]
+name = "sxp-sexos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure no_std SexOS native integration for sexnet PKU handoff and Kaleidoscope SXUI layout"
+
+[dependencies]
+sxp-wire.workspace = true
+sxp-cap.workspace = true
+sxp-ui.workspace = true

@@ -1,0 +1,1192 @@
+//! `sxp` — Native SXP command-line client (replaces `curl`, `9p`, and `ipfs`).
+
+use std::fs;
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::{Parser, Subcommand};
+use ed25519_dalek::SigningKey;
+use rand::RngCore;
+use sxp_blob::{format_hash_uri, parse_hash_uri, verify_blob, DiskBlobStore, CHUNK_SIZE};
+use sxp_cap::{Blake3Hash, CapToken, NodeId, Rights};
+use sxp_transport::discovery::DEFAULT_MAX_SKEW_SECS;
+use sxp_transport::gossip::decode_and_verify_peer_table;
+use sxp_transport::swarm::{PeerEndpoint, SwarmFetcher};
+use sxp_transport::{
+    encode_hex, fetch_blob_parallel, fetch_blob_resumable, parse_pubkey_hex, SxpUdpClient,
+};
+use sxp_wire::payload::{HashPutReq, ReadReq, StreamSubReq, WalkReq};
+use sxp_wire::{
+    flags, node_mode, FrameView, FrameWriter, MimeType, NodeStat, Opcode, Status, FRAME_HEADER_LEN,
+};
+
+const MAX_DECOMP_BUF: usize = 256 * 1024;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "sxp",
+    version,
+    about = "SXP (9X) native CLI — replaces curl, 9p, and ipfs over encrypted UDP+Noise_IK"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// List namespace paths on a remote SXP node over encrypted UDP+Noise_IK
+    Ls {
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
+    },
+    /// Read a synthetic file via a single pipelined Walk+Read+Clunk encrypted datagram
+    Cat {
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
+        /// Namespace path (e.g. /telemetry/summary)
+        path: String,
+        /// Byte offset to start reading from
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+        /// Maximum number of bytes to read
+        #[arg(long, default_value_t = 65536)]
+        len: u32,
+    },
+    /// Inspect synthetic node metadata (size, mime, mode, mtime, BLAKE3 etag) via Walk+Stat+Clunk
+    Stat {
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
+        /// Namespace path (e.g. /ui/index or /telemetry/summary)
+        path: String,
+    },
+    /// List discovered and mounted remote peers (/net/peers) on an SXP node
+    Peers {
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
+    },
+    /// Read and cryptographically verify a remote node's signed WAN/Headscale peer gossip table (/net/gossip)
+    Gossip {
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
+    },
+    /// Store a local file in the BLAKE3 DiskBlobStore and print its hash:// URI
+    Put {
+        /// File to ingest into the local blob store
+        file: PathBuf,
+        /// Local Lugosi data directory (stores blobs under <data-dir>/blobs)
+        #[arg(long, default_value = ".lugosi")]
+        data_dir: PathBuf,
+    },
+    /// Stream a local file in 64 KiB BLAKE3 chunks via Opcode::HashPut and print its hash:// URI
+    Push {
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
+        /// Local file to upload
+        file: PathBuf,
+    },
+    /// Watch a synthetic file over UDP+Noise_IK and print timestamped live values
+    Watch {
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
+        /// Namespace path (e.g. /telemetry/summary or /net/beau-5090/gpu0/temp)
+        path: String,
+        /// Polling interval in milliseconds
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+        /// Number of iterations to run (0 = infinite)
+        #[arg(long, default_value_t = 0)]
+        count: u64,
+    },
+    /// Fetch all 64 KiB chunks for a hash://blake3:<hex> URI over UDP+Noise_IK using a parallel sliding window and verify BLAKE3
+    Get {
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
+        /// Content-addressed URI (hash://blake3:<64-hex>)
+        hash_uri: String,
+        /// Optional output file path (defaults to stdout)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Resume an interrupted download from existing 64 KiB chunks in <out>.sxp.part (or <out>)
+        #[arg(long, default_value_t = false)]
+        resume: bool,
+        /// Concurrent sliding-window size for parallel chunk fetching
+        #[arg(long, default_value_t = 8)]
+        window: usize,
+        /// Optional extra comma-separated peers in <addr>:<pubkey_hex> format
+        #[arg(long, value_delimiter = ',')]
+        peers: Vec<String>,
+    },
+    /// Stripe 64 KiB BLAKE3 chunks in parallel across multiple encrypted UDP+Noise_IK peers
+    SwarmGet {
+        /// Content-addressed URI (hash://blake3:<64-hex>)
+        hash_uri: String,
+        /// Comma-separated peer endpoints in <addr>=<pubkey_hex> format
+        #[arg(long, value_delimiter = ',', required = true)]
+        peers: Vec<String>,
+        /// Optional output file path (defaults to stdout)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Concurrent sliding-window size for parallel chunk striping
+        #[arg(long, default_value_t = 8)]
+        window: usize,
+    },
+    /// Capability token operations
+    Cap {
+        #[command(subcommand)]
+        action: CapAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CapAction {
+    /// Mint and Ed25519-sign a CapToken
+    Mint {
+        /// Namespace path prefix (must start with '/')
+        #[arg(long)]
+        prefix: String,
+        /// Permission letters: r(ead), w(rite), s(tream), e(xec), d(elegate)
+        #[arg(long, default_value = "r")]
+        rights: String,
+        /// SexOS PKU hardware isolation domain (0 = any)
+        #[arg(long, default_value_t = 0)]
+        pku: u32,
+        /// Unix epoch expiration timestamp (0 = session-scoped)
+        #[arg(long, default_value_t = 0)]
+        expires: u64,
+        /// Data directory containing node_ed25519.key (generates ephemeral key if absent)
+        #[arg(long, default_value = ".lugosi")]
+        data_dir: PathBuf,
+    },
+}
+
+fn parse_rights(spec: &str) -> Result<Rights, String> {
+    let mut rights = Rights::NONE;
+    for ch in spec.chars() {
+        match ch.to_ascii_lowercase() {
+            'r' => rights = rights.union(Rights::READ),
+            'w' => rights = rights.union(Rights::WRITE),
+            's' => rights = rights.union(Rights::STREAM),
+            'e' => rights = rights.union(Rights::EXEC),
+            'd' => rights = rights.union(Rights::DELEGATE),
+            other => return Err(format!("unknown right flag '{other}' (expected r/w/s/e/d)")),
+        }
+    }
+    Ok(rights)
+}
+
+fn parse_peer_endpoint(spec: &str) -> Result<PeerEndpoint, String> {
+    let (addr_str, key_str) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("invalid peer '{spec}' (expected <addr>=<pubkey_hex>)"))?;
+    let addr: SocketAddr = addr_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid peer address '{addr_str}': {e}"))?;
+    let pubkey = parse_pubkey_hex(key_str.trim())
+        .map_err(|e| format!("invalid peer pubkey '{key_str}': {e}"))?;
+    Ok(PeerEndpoint::new(addr, pubkey))
+}
+
+fn parse_get_peer(spec: &str) -> Result<(SocketAddr, [u8; 32]), String> {
+    let (addr_str, key_str) = if let Some(pair) = spec.split_once('=') {
+        pair
+    } else {
+        spec.rsplit_once(':')
+            .ok_or_else(|| format!("invalid peer '{spec}' (expected <addr>:<pubkey_hex>)"))?
+    };
+    let addr: SocketAddr = addr_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid peer address '{addr_str}': {e}"))?;
+    let pubkey = parse_pubkey_hex(key_str.trim())
+        .map_err(|e| format!("invalid peer pubkey '{key_str}': {e}"))?;
+    Ok((addr, pubkey))
+}
+
+fn wire_err(e: sxp_wire::WireError) -> String {
+    format!("wire error: {e:?}")
+}
+
+fn maybe_decompress_frame(frame: Vec<u8>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if frame.len() >= FRAME_HEADER_LEN && (frame[5] & flags::COMPRESSED) != 0 {
+        let mut out = vec![0u8; MAX_DECOMP_BUF];
+        let n = sxp_wire::decompress_frame_payload(&frame, &mut out).map_err(wire_err)?;
+        out.truncate(n);
+        Ok(out)
+    } else {
+        Ok(frame)
+    }
+}
+
+async fn send_frame_decompressed(
+    client: &SxpUdpClient,
+    req: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let resp = client.send_frame(req).await?;
+    maybe_decompress_frame(resp)
+}
+
+async fn walk_read_clunk_range(
+    client: &SxpUdpClient,
+    seq: u64,
+    path: &str,
+    offset: u32,
+    max_len: u32,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut req_buf = vec![0u8; 256 + path.len()];
+    let mut w = FrameWriter::new(&mut req_buf, 1, seq, 0, 0).map_err(wire_err)?;
+
+    let mut walk_buf = vec![0u8; 4 + path.len()];
+    let walk_len = WalkReq { new_fid: 1, path }
+        .encode(&mut walk_buf)
+        .map_err(wire_err)?;
+
+    let mut read_buf = [0u8; ReadReq::ENCODED_LEN];
+    ReadReq { offset, max_len }
+        .encode(&mut read_buf)
+        .map_err(wire_err)?;
+
+    w.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+        .map_err(wire_err)?
+        .push_op(Opcode::Read, 1, Status::Ok, &read_buf)
+        .map_err(wire_err)?
+        .push_op(Opcode::Clunk, 1, Status::Ok, &[])
+        .map_err(wire_err)?;
+    let req_len = w.finish().map_err(wire_err)?;
+
+    let resp_bytes = send_frame_decompressed(client, &req_buf[..req_len]).await?;
+    let view = FrameView::parse_and_validate(&resp_bytes).map_err(wire_err)?;
+    let ops: Vec<_> = view.ops().collect();
+    if ops.len() < 2 {
+        return Err("incomplete compound response".into());
+    }
+    let walk_status = Status::from_u16(ops[0].header.status);
+    if walk_status != Status::Ok {
+        return Err(format!("walk '{path}' failed: {walk_status:?}").into());
+    }
+    let read_status = Status::from_u16(ops[1].header.status);
+    if read_status != Status::Ok {
+        return Err(format!("read '{path}' failed: {read_status:?}").into());
+    }
+    Ok(ops[1].body.to_vec())
+}
+
+async fn walk_read_clunk(
+    client: &SxpUdpClient,
+    seq: u64,
+    path: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    walk_read_clunk_range(client, seq, path, 0, 65536).await
+}
+
+fn format_node_mode(mode: u16) -> String {
+    let mut out = String::new();
+    if mode & node_mode::READABLE != 0 {
+        out.push('r');
+    }
+    if mode & node_mode::WRITABLE != 0 {
+        out.push('w');
+    }
+    if mode & node_mode::STREAMABLE != 0 {
+        out.push('s');
+    }
+    if mode & node_mode::IMMUTABLE != 0 {
+        out.push('i');
+    }
+    if out.is_empty() {
+        out.push('-');
+    }
+    out
+}
+
+async fn walk_stat_clunk(
+    client: &SxpUdpClient,
+    seq: u64,
+    path: &str,
+) -> Result<NodeStat, Box<dyn std::error::Error>> {
+    let mut req_buf = vec![0u8; 256 + path.len()];
+    let mut w = FrameWriter::new(&mut req_buf, 1, seq, 0, 0).map_err(wire_err)?;
+
+    let mut walk_buf = vec![0u8; 4 + path.len()];
+    let walk_len = WalkReq { new_fid: 1, path }
+        .encode(&mut walk_buf)
+        .map_err(wire_err)?;
+
+    w.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+        .map_err(wire_err)?
+        .push_op(Opcode::Stat, 1, Status::Ok, &[])
+        .map_err(wire_err)?
+        .push_op(Opcode::Clunk, 1, Status::Ok, &[])
+        .map_err(wire_err)?;
+    let req_len = w.finish().map_err(wire_err)?;
+
+    let resp_bytes = send_frame_decompressed(client, &req_buf[..req_len]).await?;
+    let view = FrameView::parse_and_validate(&resp_bytes).map_err(wire_err)?;
+    let ops: Vec<_> = view.ops().collect();
+    if ops.len() < 2 {
+        return Err("incomplete compound stat response".into());
+    }
+    let walk_status = Status::from_u16(ops[0].header.status);
+    if walk_status != Status::Ok {
+        return Err(format!("walk '{path}' failed: {walk_status:?}").into());
+    }
+    let stat_status = Status::from_u16(ops[1].header.status);
+    if stat_status != Status::Ok {
+        return Err(format!("stat '{path}' failed: {stat_status:?}").into());
+    }
+    let stat = NodeStat::decode(ops[1].body).map_err(wire_err)?;
+    Ok(stat)
+}
+
+async fn walk_stream_sub(
+    client: &SxpUdpClient,
+    seq: u64,
+    fid: u32,
+    path: &str,
+    interval_ms: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut req_buf = vec![0u8; 256 + path.len()];
+    let mut w = FrameWriter::new(&mut req_buf, 1, seq, 0, 0).map_err(wire_err)?;
+
+    let mut walk_buf = vec![0u8; 4 + path.len()];
+    let walk_len = WalkReq { new_fid: fid, path }
+        .encode(&mut walk_buf)
+        .map_err(wire_err)?;
+
+    let mut sub_buf = [0u8; StreamSubReq::ENCODED_LEN];
+    StreamSubReq {
+        interval_ms,
+        flags: 0,
+    }
+    .encode(&mut sub_buf)
+    .map_err(wire_err)?;
+
+    w.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+        .map_err(wire_err)?
+        .push_op(Opcode::StreamSub, fid, Status::Ok, &sub_buf)
+        .map_err(wire_err)?;
+    let req_len = w.finish().map_err(wire_err)?;
+
+    let resp_bytes = send_frame_decompressed(client, &req_buf[..req_len]).await?;
+    let view = FrameView::parse_and_validate(&resp_bytes).map_err(wire_err)?;
+    let ops: Vec<_> = view.ops().collect();
+    if ops.len() < 2 {
+        return Err("incomplete compound StreamSub response".into());
+    }
+    let walk_status = Status::from_u16(ops[0].header.status);
+    if walk_status != Status::Ok {
+        return Err(format!("walk '{path}' failed: {walk_status:?}").into());
+    }
+    let sub_status = Status::from_u16(ops[1].header.status);
+    if sub_status != Status::Ok {
+        return Err(format!("StreamSub '{path}' failed: {sub_status:?}").into());
+    }
+    Ok(())
+}
+
+async fn push_blob_chunked(
+    client: &SxpUdpClient,
+    data: &[u8],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let digest = Blake3Hash::hash_bytes(data).0;
+
+    if data.is_empty() {
+        let req = HashPutReq {
+            digest,
+            chunk_index: 0,
+            total_chunks: 0,
+            data: &[],
+        };
+        let mut body = vec![0u8; req.encoded_len()];
+        let body_len = req.encode(&mut body).map_err(wire_err)?;
+        let mut req_buf = vec![0u8; 256 + body_len];
+        let mut w = FrameWriter::new(&mut req_buf, 1, 1, 0, 0).map_err(wire_err)?;
+        w.push_op(Opcode::HashPut, 0, Status::Ok, &body[..body_len])
+            .map_err(wire_err)?;
+        let req_len = w.finish().map_err(wire_err)?;
+
+        let resp_bytes = send_frame_decompressed(client, &req_buf[..req_len]).await?;
+        let view = FrameView::parse_and_validate(&resp_bytes).map_err(wire_err)?;
+        let op = view.ops().next().ok_or("empty HashPut response")?;
+        let status = Status::from_u16(op.header.status);
+        if status != Status::Ok {
+            return Err(format!("HashPut empty blob failed: {status:?}").into());
+        }
+        let completed = op.body.first().copied().unwrap_or(0) == 1;
+        if !completed {
+            return Err("remote node did not confirm empty blob completion".into());
+        }
+        return Ok(format_hash_uri(&digest));
+    }
+
+    let total_chunks = data.len().div_ceil(CHUNK_SIZE) as u32;
+    let mut completed = false;
+    for (idx, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
+        let req = HashPutReq {
+            digest,
+            chunk_index: idx as u32,
+            total_chunks,
+            data: chunk,
+        };
+        let mut body = vec![0u8; req.encoded_len()];
+        let body_len = req.encode(&mut body).map_err(wire_err)?;
+        let mut req_buf = vec![0u8; 256 + body_len];
+        let mut w = FrameWriter::new(&mut req_buf, 1, (idx + 1) as u64, 0, 0).map_err(wire_err)?;
+        w.push_op(Opcode::HashPut, 0, Status::Ok, &body[..body_len])
+            .map_err(wire_err)?;
+        let req_len = w.finish().map_err(wire_err)?;
+
+        let resp_bytes = send_frame_decompressed(client, &req_buf[..req_len]).await?;
+        let view = FrameView::parse_and_validate(&resp_bytes).map_err(wire_err)?;
+        let op = view.ops().next().ok_or("empty HashPut response")?;
+        let status = Status::from_u16(op.header.status);
+        if status != Status::Ok {
+            return Err(format!("HashPut chunk {idx}/{total_chunks} failed: {status:?}").into());
+        }
+        completed = op.body.first().copied().unwrap_or(0) == 1;
+    }
+
+    if !completed {
+        return Err("remote node did not confirm blob completion after final chunk".into());
+    }
+
+    Ok(format_hash_uri(&digest))
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_or_ephemeral_signing_key(data_dir: &PathBuf) -> SigningKey {
+    let key_path = data_dir.join("node_ed25519.key");
+    if let Ok(bytes) = fs::read(&key_path) {
+        if bytes.len() == 32 {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&bytes);
+            return SigningKey::from_bytes(&seed);
+        }
+    }
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    SigningKey::from_bytes(&seed)
+}
+
+fn part_path_for(out_path: &Path) -> PathBuf {
+    let mut os = out_path.as_os_str().to_os_string();
+    os.push(".sxp.part");
+    PathBuf::from(os)
+}
+
+/// Load already-downloaded 64 KiB chunks from `<out>.sxp.part` (or `<out>` if present).
+///
+/// If the file on disk already matches the target BLAKE3 `digest`, all chunks (including
+/// any final sub-64 KiB chunk) are returned so `fetch_blob_resumable` succeeds with zero
+/// network requests. Otherwise, only complete 64 KiB chunks are returned so a truncated
+/// trailing chunk never corrupts reassembly.
+fn load_existing_chunks(out_path: &Path, digest: &[u8; 32]) -> Vec<(u32, Vec<u8>)> {
+    let part_path = part_path_for(out_path);
+    let source = if part_path.exists() {
+        part_path
+    } else if out_path.exists() {
+        out_path.to_path_buf()
+    } else {
+        return Vec::new();
+    };
+
+    let Ok(bytes) = fs::read(&source) else {
+        return Vec::new();
+    };
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+
+    let complete_match = verify_blob(digest, &bytes);
+    bytes
+        .chunks(CHUNK_SIZE)
+        .enumerate()
+        .filter(|(_, chunk)| complete_match || chunk.len() == CHUNK_SIZE)
+        .map(|(idx, chunk)| (idx as u32, chunk.to_vec()))
+        .collect()
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Ls { addr, pubkey_hex } => {
+            let socket_addr: SocketAddr = addr.parse()?;
+            let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+            let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+            let bytes = walk_read_clunk(&client, 1, "/_ls").await?;
+            let listing = String::from_utf8_lossy(&bytes);
+            println!("{listing}");
+        }
+        Commands::Cat {
+            addr,
+            pubkey_hex,
+            path,
+            offset,
+            len,
+        } => {
+            let socket_addr: SocketAddr = addr.parse()?;
+            let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+            let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+            let bytes = walk_read_clunk_range(&client, 1, &path, offset, len).await?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&bytes)?;
+            stdout.flush()?;
+        }
+        Commands::Stat {
+            addr,
+            pubkey_hex,
+            path,
+        } => {
+            let socket_addr: SocketAddr = addr.parse()?;
+            let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+            let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+            let stat = walk_stat_clunk(&client, 1, &path).await?;
+            let mime = MimeType::from_u16(stat.mime).as_str();
+            let mode_str = format_node_mode(stat.mode);
+            let etag_hex = encode_hex(&stat.etag);
+            println!("path:  {path}");
+            println!("size:  {}", stat.size);
+            println!("mime:  {mime}");
+            println!("mode:  {mode_str} (0x{:04x})", stat.mode);
+            println!("mtime: {}", stat.mtime);
+            println!("etag:  blake3:{etag_hex}");
+        }
+        Commands::Peers { addr, pubkey_hex } => {
+            let socket_addr: SocketAddr = addr.parse()?;
+            let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+            let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+            let bytes = walk_read_clunk(&client, 1, "/net/peers").await?;
+            let listing = String::from_utf8_lossy(&bytes);
+            let trimmed = listing.trim();
+            if trimmed.is_empty() {
+                println!("(no peers mounted)");
+            } else {
+                println!("{trimmed}");
+            }
+        }
+        Commands::Gossip { addr, pubkey_hex } => {
+            let socket_addr: SocketAddr = addr.parse()?;
+            let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+            let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+            let bytes = walk_read_clunk(&client, 1, "/net/gossip").await?;
+            let entries =
+                decode_and_verify_peer_table(&bytes, now_unix_secs(), DEFAULT_MAX_SKEW_SECS);
+            if entries.is_empty() {
+                println!("(no verified gossip peers)");
+            } else {
+                println!(
+                    "{:<20} {:<24} {:<64} {}",
+                    "NAME", "ADDR", "NODE_ID", "NOISE_PUBKEY"
+                );
+                for entry in entries {
+                    println!(
+                        "{:<20} {:<24} {:<64} {}",
+                        entry.beacon.name,
+                        entry.addr,
+                        encode_hex(&entry.beacon.node_id),
+                        encode_hex(&entry.beacon.noise_pubkey),
+                    );
+                }
+            }
+        }
+        Commands::Put { file, data_dir } => {
+            let data = fs::read(&file)?;
+            let mut store = DiskBlobStore::open(data_dir.join("blobs"))?;
+            let meta = store.put(&data)?;
+            println!("{}", format_hash_uri(&meta.root_hash));
+        }
+        Commands::Push {
+            addr,
+            pubkey_hex,
+            file,
+        } => {
+            let data = fs::read(&file)?;
+            let socket_addr: SocketAddr = addr.parse()?;
+            let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+            let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+            let hash_uri = push_blob_chunked(&client, &data).await?;
+            println!("{hash_uri}");
+        }
+        Commands::Watch {
+            addr,
+            pubkey_hex,
+            path,
+            interval_ms,
+            count,
+        } => {
+            let socket_addr: SocketAddr = addr.parse()?;
+            let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+            let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+            let mut push_rx = client.subscribe_pushes();
+            let interval_u32 = interval_ms.clamp(1, u32::MAX as u64) as u32;
+            walk_stream_sub(&client, 1, 1, &path, interval_u32).await?;
+
+            let mut received: u64 = 0;
+            loop {
+                match push_rx.recv().await {
+                    Ok(raw_frame) => {
+                        let frame = match maybe_decompress_frame(raw_frame) {
+                            Ok(f) => f,
+                            Err(_) => continue,
+                        };
+                        let Ok(view) = FrameView::parse_and_validate(&frame) else {
+                            continue;
+                        };
+                        for op in view.ops() {
+                            if op.header.opcode_enum() == Ok(Opcode::StreamData)
+                                && op.header.fid == 1
+                                && Status::from_u16(op.header.status) == Status::Ok
+                            {
+                                let value = String::from_utf8_lossy(op.body);
+                                println!("[{}] {}", now_unix_secs(), value.trim_end());
+                                received += 1;
+                                if count > 0 && received >= count {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+        Commands::Get {
+            addr,
+            pubkey_hex,
+            hash_uri,
+            out,
+            resume,
+            window,
+            peers,
+        } => {
+            let socket_addr: SocketAddr = addr.parse()?;
+            let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+            let digest = parse_hash_uri(&hash_uri)
+                .ok_or_else(|| format!("invalid hash URI: {hash_uri}"))?;
+
+            let mut clients = Vec::with_capacity(1 + peers.len());
+            clients.push(Arc::new(SxpUdpClient::connect(socket_addr, pubkey).await?));
+            for spec in &peers {
+                let trimmed = spec.trim();
+                if !trimmed.is_empty() {
+                    let (peer_addr, peer_pubkey) = parse_get_peer(trimmed)?;
+                    clients.push(Arc::new(
+                        SxpUdpClient::connect(peer_addr, peer_pubkey).await?,
+                    ));
+                }
+            }
+
+            let existing_chunks = if resume {
+                out.as_deref()
+                    .map(|p| load_existing_chunks(p, &digest))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let reused_chunks = existing_chunks.len();
+
+            let verified = if resume {
+                fetch_blob_resumable(&clients, digest, window, existing_chunks).await?
+            } else {
+                fetch_blob_parallel(&clients, digest, window).await?
+            };
+            let total_chunks = if verified.is_empty() {
+                0
+            } else {
+                verified.len().div_ceil(CHUNK_SIZE)
+            };
+            match out {
+                Some(path) => {
+                    fs::write(&path, &verified)?;
+                    if resume {
+                        let part = part_path_for(&path);
+                        if part.exists() {
+                            let _ = fs::remove_file(&part);
+                        }
+                    }
+                    eprintln!(
+                        "Verified {} ({} bytes, {} chunks, reused={}, {} peer(s), window={}) -> {}",
+                        hash_uri,
+                        verified.len(),
+                        total_chunks,
+                        reused_chunks,
+                        clients.len(),
+                        window.clamp(1, 32),
+                        path.display()
+                    );
+                }
+                None => {
+                    let mut stdout = io::stdout().lock();
+                    stdout.write_all(&verified)?;
+                    stdout.flush()?;
+                }
+            }
+        }
+        Commands::SwarmGet {
+            hash_uri,
+            peers,
+            out,
+            window,
+        } => {
+            let digest = parse_hash_uri(&hash_uri)
+                .ok_or_else(|| format!("invalid hash URI: {hash_uri}"))?;
+            let mut endpoints = Vec::with_capacity(peers.len());
+            for spec in &peers {
+                let trimmed = spec.trim();
+                if !trimmed.is_empty() {
+                    endpoints.push(parse_peer_endpoint(trimmed)?);
+                }
+            }
+            if endpoints.is_empty() {
+                return Err("swarm-get requires at least one --peers <addr=pubkey_hex> entry".into());
+            }
+
+            let fetcher = SwarmFetcher::new(endpoints, window);
+            let (verified, stats) = fetcher.fetch_with_stats(digest).await?;
+            match out {
+                Some(path) => {
+                    fs::write(&path, &verified)?;
+                    eprintln!(
+                        "Swarm-verified {} ({} bytes, {} chunks, per_peer={:?}, retries={}) -> {}",
+                        hash_uri,
+                        verified.len(),
+                        stats.total_chunks,
+                        stats.chunks_per_peer,
+                        stats.retries,
+                        path.display()
+                    );
+                }
+                None => {
+                    let mut stdout = io::stdout().lock();
+                    stdout.write_all(&verified)?;
+                    stdout.flush()?;
+                }
+            }
+        }
+        Commands::Cap { action } => match action {
+            CapAction::Mint {
+                prefix,
+                rights,
+                pku,
+                expires,
+                data_dir,
+            } => {
+                let parsed_rights = parse_rights(&rights)?;
+                let signing_key = load_or_ephemeral_signing_key(&data_dir);
+                let issuer = NodeId::from_verifying_key(&signing_key.verifying_key());
+                let mut token =
+                    CapToken::mint(issuer, NodeId::ANY, parsed_rights, pku, expires, &prefix)
+                        .map_err(|e| format!("failed to mint CapToken: {e:?}"))?;
+                token.sign(&signing_key);
+                token
+                    .verify_signature()
+                    .map_err(|e| format!("signature verification failed: {e:?}"))?;
+
+                let issuer_hex = encode_hex(&issuer.0);
+                let token_hex = encode_hex(&token.to_bytes());
+                println!("cap://ed25519:{issuer_hex}/{token_hex}");
+            }
+        },
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rights_flags() {
+        assert_eq!(
+            parse_rights("rwse").unwrap(),
+            Rights::READ
+                .union(Rights::WRITE)
+                .union(Rights::STREAM)
+                .union(Rights::EXEC)
+        );
+        assert_eq!(parse_rights("r").unwrap(), Rights::READ);
+        assert!(parse_rights("rz").is_err());
+    }
+
+    #[test]
+    fn cli_parses_all_subcommands() {
+        let _ = Cli::try_parse_from(["sxp", "ls", "127.0.0.1:7978", &"00".repeat(32)]).unwrap();
+        let _ = Cli::try_parse_from([
+            "sxp",
+            "cat",
+            "127.0.0.1:7978",
+            &"00".repeat(32),
+            "/telemetry/summary",
+        ])
+        .unwrap();
+        let stat_cmd = Cli::try_parse_from([
+            "sxp",
+            "stat",
+            "127.0.0.1:7978",
+            &"00".repeat(32),
+            "/ui/index",
+        ])
+        .unwrap();
+        match stat_cmd.command {
+            Commands::Stat {
+                addr,
+                pubkey_hex,
+                path,
+            } => {
+                assert_eq!(addr, "127.0.0.1:7978");
+                assert_eq!(pubkey_hex, "00".repeat(32));
+                assert_eq!(path, "/ui/index");
+            }
+            other => panic!("expected Stat, got {other:?}"),
+        }
+
+        let peers_cmd = Cli::try_parse_from([
+            "sxp",
+            "peers",
+            "127.0.0.1:7978",
+            &"11".repeat(32),
+        ])
+        .unwrap();
+        match peers_cmd.command {
+            Commands::Peers { addr, pubkey_hex } => {
+                assert_eq!(addr, "127.0.0.1:7978");
+                assert_eq!(pubkey_hex, "11".repeat(32));
+            }
+            other => panic!("expected Peers, got {other:?}"),
+        }
+
+        let _ = Cli::try_parse_from(["sxp", "put", "README.md"]).unwrap();
+        let _ = Cli::try_parse_from([
+            "sxp",
+            "push",
+            "127.0.0.1:7978",
+            &"00".repeat(32),
+            "README.md",
+        ])
+        .unwrap();
+        let watch = Cli::try_parse_from([
+            "sxp",
+            "watch",
+            "127.0.0.1:7978",
+            &"00".repeat(32),
+            "/net/beau-5090/gpu0/temp",
+            "--interval-ms",
+            "250",
+            "--count",
+            "3",
+        ])
+        .unwrap();
+        match watch.command {
+            Commands::Watch {
+                path,
+                interval_ms,
+                count,
+                ..
+            } => {
+                assert_eq!(path, "/net/beau-5090/gpu0/temp");
+                assert_eq!(interval_ms, 250);
+                assert_eq!(count, 3);
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        }
+        let _ = Cli::try_parse_from([
+            "sxp",
+            "get",
+            "127.0.0.1:7978",
+            &"00".repeat(32),
+            &format!("hash://blake3:{}", "aa".repeat(32)),
+            "--out",
+            "/tmp/out.bin",
+        ])
+        .unwrap();
+        let _ = Cli::try_parse_from([
+            "sxp",
+            "cap",
+            "mint",
+            "--prefix",
+            "/gpu0",
+            "--rights",
+            "rwse",
+            "--pku",
+            "7",
+        ])
+        .unwrap();
+
+        let peer_arg = format!(
+            "127.0.0.1:7978={},127.0.0.1:7988={}",
+            "11".repeat(32),
+            "22".repeat(32)
+        );
+        let parsed = Cli::try_parse_from([
+            "sxp",
+            "swarm-get",
+            &format!("hash://blake3:{}", "aa".repeat(32)),
+            "--peers",
+            &peer_arg,
+            "--out",
+            "/tmp/swarm.bin",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::SwarmGet { peers, out, .. } => {
+                assert_eq!(peers.len(), 2);
+                assert_eq!(out, Some(PathBuf::from("/tmp/swarm.bin")));
+                let ep0 = parse_peer_endpoint(&peers[0]).unwrap();
+                let ep1 = parse_peer_endpoint(&peers[1]).unwrap();
+                assert_eq!(ep0.addr, "127.0.0.1:7978".parse::<SocketAddr>().unwrap());
+                assert_eq!(ep0.pubkey, [0x11u8; 32]);
+                assert_eq!(ep1.addr, "127.0.0.1:7988".parse::<SocketAddr>().unwrap());
+                assert_eq!(ep1.pubkey, [0x22u8; 32]);
+            }
+            other => panic!("expected SwarmGet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_peer_endpoints() {
+        assert!(parse_peer_endpoint("127.0.0.1:7978").is_err());
+        assert!(parse_peer_endpoint("not-an-addr=00").is_err());
+        assert!(parse_peer_endpoint("127.0.0.1:7978=deadbeef").is_err());
+    }
+
+    #[test]
+    fn cli_parses_cat_range_and_get_parallel_flags() {
+        let cat_cmd = Cli::try_parse_from([
+            "sxp",
+            "cat",
+            "127.0.0.1:7978",
+            &"00".repeat(32),
+            "/docs/manifesto/text",
+            "--offset",
+            "128",
+            "--len",
+            "4096",
+        ])
+        .unwrap();
+        match cat_cmd.command {
+            Commands::Cat {
+                path, offset, len, ..
+            } => {
+                assert_eq!(path, "/docs/manifesto/text");
+                assert_eq!(offset, 128);
+                assert_eq!(len, 4096);
+            }
+            other => panic!("expected Cat, got {other:?}"),
+        }
+
+        let extra_peers = format!(
+            "127.0.0.1:7988:{},[::1]:7989:{}",
+            "22".repeat(32),
+            "33".repeat(32)
+        );
+        let get_cmd = Cli::try_parse_from([
+            "sxp",
+            "get",
+            "127.0.0.1:7978",
+            &"11".repeat(32),
+            &format!("hash://blake3:{}", "aa".repeat(32)),
+            "--out",
+            "/tmp/parallel.bin",
+            "--window",
+            "16",
+            "--peers",
+            &extra_peers,
+        ])
+        .unwrap();
+        match get_cmd.command {
+            Commands::Get {
+                out, window, peers, ..
+            } => {
+                assert_eq!(out, Some(PathBuf::from("/tmp/parallel.bin")));
+                assert_eq!(window, 16);
+                assert_eq!(peers.len(), 2);
+                let (addr0, key0) = parse_get_peer(&peers[0]).unwrap();
+                let (addr1, key1) = parse_get_peer(&peers[1]).unwrap();
+                assert_eq!(addr0, "127.0.0.1:7988".parse::<SocketAddr>().unwrap());
+                assert_eq!(key0, [0x22u8; 32]);
+                assert_eq!(addr1, "[::1]:7989".parse::<SocketAddr>().unwrap());
+                assert_eq!(key1, [0x33u8; 32]);
+            }
+            other => panic!("expected Get, got {other:?}"),
+        }
+
+        // Default values for --offset, --len, --window, --peers
+        let cat_def = Cli::try_parse_from([
+            "sxp",
+            "cat",
+            "127.0.0.1:7978",
+            &"00".repeat(32),
+            "/telemetry/summary",
+        ])
+        .unwrap();
+        match cat_def.command {
+            Commands::Cat { offset, len, .. } => {
+                assert_eq!(offset, 0);
+                assert_eq!(len, 65536);
+            }
+            other => panic!("expected Cat, got {other:?}"),
+        }
+
+        let get_def = Cli::try_parse_from([
+            "sxp",
+            "get",
+            "127.0.0.1:7978",
+            &"00".repeat(32),
+            &format!("hash://blake3:{}", "aa".repeat(32)),
+        ])
+        .unwrap();
+        match get_def.command {
+            Commands::Get { window, peers, .. } => {
+                assert_eq!(window, 8);
+                assert!(peers.is_empty());
+            }
+            other => panic!("expected Get, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn maybe_decompress_frame_handles_compressed_and_uncompressed() {
+        let body = "sxp-compressed-cli-frame-payload\n".repeat(24);
+        let mut raw = vec![0u8; 2048];
+        let mut w = FrameWriter::new(&mut raw, 1, 7, 0, flags::RESPONSE).unwrap();
+        w.push_op(Opcode::Read, 1, Status::Ok, body.as_bytes())
+            .unwrap();
+        let raw_len = w.finish().unwrap();
+
+        let mut compressed = vec![0u8; 2048];
+        let comp_len =
+            sxp_wire::compress_frame_payload(&raw[..raw_len], &mut compressed).unwrap();
+        assert_ne!(compressed[5] & flags::COMPRESSED, 0);
+
+        let restored = maybe_decompress_frame(compressed[..comp_len].to_vec()).unwrap();
+        assert_eq!(restored[5] & flags::COMPRESSED, 0);
+        let view = FrameView::parse_and_validate(&restored).unwrap();
+        let op = view.ops().next().unwrap();
+        assert_eq!(op.body, body.as_bytes());
+    }
+
+    #[test]
+    fn cli_parses_gossip_and_get_resume_flags() {
+        let gossip_cmd = Cli::try_parse_from([
+            "sxp",
+            "gossip",
+            "100.64.0.1:7978",
+            &"aa".repeat(32),
+        ])
+        .unwrap();
+        match gossip_cmd.command {
+            Commands::Gossip { addr, pubkey_hex } => {
+                assert_eq!(addr, "100.64.0.1:7978");
+                assert_eq!(pubkey_hex, "aa".repeat(32));
+            }
+            other => panic!("expected Gossip, got {other:?}"),
+        }
+
+        let get_resume = Cli::try_parse_from([
+            "sxp",
+            "get",
+            "127.0.0.1:7978",
+            &"11".repeat(32),
+            &format!("hash://blake3:{}", "bb".repeat(32)),
+            "--out",
+            "/tmp/resumed.bin",
+            "--resume",
+            "--window",
+            "12",
+        ])
+        .unwrap();
+        match get_resume.command {
+            Commands::Get {
+                out,
+                resume,
+                window,
+                ..
+            } => {
+                assert_eq!(out, Some(PathBuf::from("/tmp/resumed.bin")));
+                assert!(resume);
+                assert_eq!(window, 12);
+            }
+            other => panic!("expected Get, got {other:?}"),
+        }
+
+        let get_default = Cli::try_parse_from([
+            "sxp",
+            "get",
+            "127.0.0.1:7978",
+            &"11".repeat(32),
+            &format!("hash://blake3:{}", "bb".repeat(32)),
+        ])
+        .unwrap();
+        match get_default.command {
+            Commands::Get { resume, .. } => assert!(!resume),
+            other => panic!("expected Get, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_existing_chunks_reads_part_file_and_skips_truncated_tail() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sxp_cli_resume_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let out_path = tmp_dir.join("model.bin");
+        let part_path = part_path_for(&out_path);
+
+        // 2 complete 64 KiB chunks + 512 bytes of a truncated 3rd chunk
+        let full_payload: Vec<u8> = (0..(2 * CHUNK_SIZE + 20_000))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let digest = Blake3Hash::hash_bytes(&full_payload).0;
+
+        fs::write(&part_path, &full_payload[..(2 * CHUNK_SIZE + 512)]).unwrap();
+        let chunks = load_existing_chunks(&out_path, &digest);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0, 0);
+        assert_eq!(chunks[0].1.len(), CHUNK_SIZE);
+        assert_eq!(chunks[1].0, 1);
+        assert_eq!(chunks[1].1.len(), CHUNK_SIZE);
+
+        // Complete file matching digest returns all 3 chunks including the final partial chunk
+        let _ = fs::remove_file(&part_path);
+        fs::write(&out_path, &full_payload).unwrap();
+        let all_chunks = load_existing_chunks(&out_path, &digest);
+        assert_eq!(all_chunks.len(), 3);
+        assert_eq!(all_chunks[2].1.len(), 20_000);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

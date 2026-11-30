@@ -1,0 +1,27 @@
+[package]
+name = "lugosid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lugosi SXP node daemon with encrypted UDP+Noise_IK transport and binary WebSocket gateway"
+
+[[bin]]
+name = "lugosid"
+path = "src/main.rs"
+
+[dependencies]
+sxp-wire.workspace = true
+sxp-cap.workspace = true
+sxp-ui.workspace = true
+sxp-ns.workspace = true
+sxp-blob.workspace = true
+sxp-crdt.workspace = true
+sxp-drive.workspace = true
+sxp-transport.workspace = true
+ed25519-dalek.workspace = true
+blake3.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+clap.workspace = true
+rand.workspace = true

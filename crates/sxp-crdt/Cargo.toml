@@ -1,0 +1,13 @@
+[package]
+name = "sxp-crdt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Binary CRDT engine (RGA text, LWW map, live presence) for SXP real-time collaboration"
+
+[features]
+default = ["std"]
+std = ["blake3/std"]
+
+[dependencies]
+blake3 = { workspace = true }

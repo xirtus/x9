@@ -1,0 +1,6 @@
+[package]
+name = "sxp-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Gopher 2.0 compact binary semantic UI tree for SexOS sexdisplay and Lugosi WebGPU"

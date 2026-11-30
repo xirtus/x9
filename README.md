@@ -1,0 +1,138 @@
+# X9 Protocol
+
+**The Zero-Copy, Capability-Native Successor to HTTP, Gopher & IPFS.**
+
+X9 (wire protocol **SXP**) unifies Plan 9 synthetic-file namespaces, Gopher's declarative UI simplicity, BitTorrent/IPFS content-addressed swarms, and WireGuard/Noise transport security into a single binary protocol—paired with **Kintsugi**, a Post-Apple Liquid Glass mesh browser.
+
+Designed from the ground up to run both as a `#![no_std]` microkernel protocol (for SexOS PKU/PDX zero-copy ring handoff) and across macOS/Linux user-space nodes over a single encrypted UDP socket.
+
+---
+
+## Why X9?
+
+| Dimension | HTTP/1.1–3 | Gopher | IPFS | **X9 (SXP)** |
+| :--- | :--- | :--- | :--- | :--- |
+| **Wire Format** | Text headers / HPACK / QPACK | Plaintext lines | Protobuf / libp2p | **`#[repr(C)]` zero-copy binary** (32 B frame + 16 B op, 32M ops/s) |
+| **Round Trips** | Separate requests / head-of-line (TCP) | 1 RTT per menu | Multi-RTT DHT + Bitswap | **Pipelined compound frames** (`Walk+Read/CondRead+Clunk` in 1 datagram) |
+| **Security & Auth** | Optional TLS + bearer cookies/JWTs | None | Optional libp2p Noise | **Mandatory `Noise_IK` UDP + 64-bit `ReplayWindow` + 208 B Ed25519 `CapToken`** |
+| **Addressing** | Location-bound URLs | Host + selector | Immutable CIDs only | **Hybrid URIs**: `x9://` (`xp://`), `live://`, `hash://blake3:…`, `cap://` |
+| **UI & Compute** | Multi-MB HTML/CSS/JS bundles | Static text menus | Static gateways | **~1 KiB binary `SXUI` scene graphs + capability-sandboxed `hash://` WASM** |
+| **Kernel Readiness** | Userspace TCP/TLS stacks | Userspace | Userspace | **`#![no_std]` core** (`sxp-wire`, `sxp-cap`, `sxp-ui`, `sxp-ns`, `sxp-sexos`) |
+
+---
+
+## Measured Benchmarks
+
+Release-mode head-to-head results from `cargo run --release -p sxp-bench` on Apple M5 (`arm64`, macOS loopback), comparing **X9/SXP** (ChaCha20-Poly1305 encrypted UDP + 64-bit anti-replay + Ed25519 `CapToken` + BLAKE3) against **unencrypted plaintext HTTP/1.1** (TCP keep-alive, `TCP_NODELAY`):
+
+| Benchmark | X9/SXP (Encrypted UDP + Binary) | HTTP/1.1 (Plaintext TCP) | Delta |
+| :--- | :--- | :--- | :--- |
+| **In-Process Framing** (500k ops, zero-alloc) | **32.02M ops/s** (31.2 ns/op) | 1.68M ops/s (593.7 ns/op) | **19.01× faster** |
+| **Wire Footprint** (`Walk+Read+Clunk` vs `GET`) | **264 B** raw / **330 B** encrypted | 402 B plaintext | **34.3% smaller** raw (**17.9%** incl. AEAD) |
+| **Live Concurrent** (16 clients, 1,600 reqs) | **97,860 req/s** (1 UDP socket) | 116,640 req/s (16 TCP sockets) | Encrypted single-socket mux, zero HOL blocking |
+| **Conditional Cache Hit** (`NotModified` / `304`) | **22.3 µs** p50 · **224 B** raw (**290 B** enc) | 24.3 µs p50 · 397 B plaintext | **Faster p50**, **27.0% fewer bytes** incl. AEAD |
+| **4 MiB Verified Blob** (BLAKE3-verified) | **345.8 MB/s** (11.57 ms, encrypted UDP) | 1,446.0 MB/s (plaintext loopback) | Saturates 2.5 GbE with per-chunk BLAKE3 + AEAD |
+| **`#![no_std]` LZ Compression** (4,920 B frame) | **10.65×** (462 B) · **6.87 GB/s** decomp | External gzip/brotli | Zero-alloc `[u16; 1024]` stack hash table |
+| **UI + Applet Footprint** (`/ui/index` + WASM) | **1,517 B** (1,006 B `SXUI` + 511 B WASM) | ~180 KiB gzipped minimal SPA | **122× smaller** |
+
+Full methodology and engineering breakdown: [docs/BENCHMARKS.md](./docs/BENCHMARKS.md).
+
+---
+
+## Hybrid URI Addressing
+
+Every resource on an X9 mesh uses one of four self-certifying or scoped URI families:
+
+| Scheme | Semantics | Example |
+| :--- | :--- | :--- |
+| `x9://` / `xp://` | Human-facing navigation resolving a node (self-certifying key or local petname), mounting `/ui/index` or a synthetic path. | `x9://local/ui/index`, `xp://xirtus.dev/fleet` |
+| `live://` | Mutable Plan 9–style synthetic files and unsolicited server-pushed streams (`STREAM_PUSH`). | `live://local/telemetry/summary` |
+| `hash://blake3:…` | Immutable, content-addressed 256-bit BLAKE3 blobs fetched in parallel 64 KiB swarm chunks (`HashFetch`/`HashChunk`). | `hash://blake3:af1349b9f5f9a1a6…` |
+| `cap://` | Unforgeable, 208-byte Ed25519 attenuated capability tokens granting scoped, delegatable subtree rights. | `cap://ed25519:<node_hex>/<token_b64>` |
+
+---
+
+## Architecture & Crate Map
+
+The workspace comprises **13 Rust crates** (with a `#![no_std]` microkernel-ready core) plus the **Kintsugi** browser frontend:
+
+### `#![no_std]` Microkernel Core
+| Crate | Purpose |
+| :--- | :--- |
+| `crates/sxp-wire` | Zero-copy `#[repr(C)]` `FrameHeader`/`OpHeader`, pipelined compound framing, `#![no_std]` LZ4-style compression (`6.87 GB/s` decode). |
+| `crates/sxp-cap` | 208-byte Ed25519 `CapToken` attenuation & verification, hybrid URI parser (`x9://`, `xp://`, `live://`, `hash://`, `cap://`). |
+| `crates/sxp-ui` | Binary `SXUI` declarative UI scene graph encoder/decoder ("Gopher 2.0"). |
+| `crates/sxp-ns` | Plan 9–style synthetic namespace tree, `Walk`/`Read`/`CondRead`/`Write`/`Stat`/`Watch` dispatch & fid table. |
+| `crates/sxp-sexos` | SexOS Single-Address-Space OS (SASOS) PKU/PDX zero-copy ring adapter (`sexnet` / `sexdisplay`). |
+
+### Transport, Storage, Compute & Sync
+| Crate | Purpose |
+| :--- | :--- |
+| `crates/sxp-transport` | `Noise_IK_25519_ChaChaPoly_BLAKE2s` multiplexed UDP, 64-bit `ReplayWindow`, Jacobson/Karels SRTT, fragmentation, `STREAM_PUSH`, LAN `PeerBeacon`. |
+| `crates/sxp-blob` | Content-addressed 64 KiB BLAKE3 chunk store, parallel multi-peer swarm fetch (`fetch_blob_parallel`), resumable downloads. |
+| `crates/sxp-crdt` | Conflict-free replicated state primitives (`LwwMap`, `OrSet`) synchronized over X9 namespaces. |
+| `crates/sxp-wasm` | Capability-sandboxed, fuel-metered `wasmi` runtime for `hash://` WASM applets & shaders. |
+| `crates/sxp-drive` | Local & mesh-backed synthetic filesystem mounts with live watch notifications. |
+
+### Daemons, CLI, Benchmarks & Browser
+| Component | Purpose |
+| :--- | :--- |
+| `crates/lugosid` | Reference X9 mesh daemon with UDP Noise transport, LAN gossip discovery, `SXUI` + WASM serving, and local HTTP/WS bridge (`:7980`). |
+| `crates/sxp-cli` | Command-line client (`sxp`) for namespace navigation, streaming, swarm transfers, peer gossip, and capability minting. |
+| `crates/sxp-bench` | Reproducible release-mode benchmark suite comparing X9/SXP against plaintext HTTP/1.1. |
+| `kintsugi/` | **Kintsugi** — Post-Apple Liquid Glass + Logic Noir native X9 mesh browser. See [kintsugi/README.md](./kintsugi/README.md). |
+
+Protocol specification (RFC v1.0): [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
+
+---
+
+## Quickstart
+
+### 1. Run Tests & Benchmarks
+```bash
+cargo test --workspace
+cargo run --release -p sxp-bench
+```
+
+### 2. Boot an X9 Node
+```bash
+cargo run -p lugosid -- --name local --http-bridge 127.0.0.1:7980
+```
+
+### 3. Explore via `sxp` CLI
+```bash
+# Navigate synthetic namespaces & streams
+cargo run -p sxp-cli -- ls x9://local/
+cargo run -p sxp-cli -- cat live://local/telemetry/summary
+cargo run -p sxp-cli -- stat x9://local/ui/index
+cargo run -p sxp-cli -- watch live://local/telemetry/summary
+
+# Content-addressed BLAKE3 swarm blobs
+cargo run -p sxp-cli -- push ./README.md
+cargo run -p sxp-cli -- get --resume hash://blake3:<digest> -o ./out.md
+
+# Mesh discovery & attenuated Ed25519 capabilities
+cargo run -p sxp-cli -- peers
+cargo run -p sxp-cli -- gossip
+cargo run -p sxp-cli -- cap mint --path /telemetry --rights read
+```
+
+### 4. Launch Kintsugi Browser
+```bash
+cd kintsugi
+npm install
+npm run dev
+```
+Open `http://localhost:5173` while `lugosid` is running on `127.0.0.1:7980`.
+
+---
+
+## Documentation
+
+- [Protocol Specification (RFC v1.0)](./docs/ARCHITECTURE.md)
+- [X9 vs. HTTP/1.1 Benchmarks](./docs/BENCHMARKS.md)
+- [Kintsugi Mesh Browser](./kintsugi/README.md)
+
+## License
+
+Licensed under [GPL-3.0-or-later](./LICENSE).

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sxp-wire",
+    "crates/sxp-cap",
+    "crates/sxp-ui",
+    "crates/sxp-ns",
+    "crates/sxp-blob",
+    "crates/sxp-transport",
+    "crates/sxp-crdt",
+    "crates/sxp-wasm",
+    "crates/sxp-drive",
+    "crates/sxp-sexos",
+    "crates/lugosid",
+    "crates/sxp-cli",
+    "crates/sxp-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/xirtus/x9"
+
+[workspace.dependencies]
+sxp-wire = { path = "crates/sxp-wire" }
+sxp-cap = { path = "crates/sxp-cap" }
+sxp-ui = { path = "crates/sxp-ui" }
+sxp-ns = { path = "crates/sxp-ns" }
+sxp-blob = { path = "crates/sxp-blob" }
+sxp-transport = { path = "crates/sxp-transport" }
+sxp-crdt = { path = "crates/sxp-crdt" }
+sxp-wasm = { path = "crates/sxp-wasm" }
+sxp-drive = { path = "crates/sxp-drive" }
+blake3 = { version = "1.5", default-features = false }
+ed25519-dalek = { version = "2.1", default-features = false }
+snow = "0.9"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"
+wasmi = "0.36"

@@ -1,0 +1,13 @@
+[package]
+name = "sxp-blob"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BLAKE3 content-addressed swarm chunk store for SXP (hash://blake3:<hex>)"
+
+[features]
+default = ["std"]
+std = ["blake3/std"]
+
+[dependencies]
+blake3 = { workspace = true }

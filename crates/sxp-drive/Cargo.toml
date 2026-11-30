@@ -1,0 +1,13 @@
+[package]
+name = "sxp-drive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Content-addressed P2P Drive with BLAKE3 manifests, delta sync, and attenuated cap:// folder sharing"
+
+[dependencies]
+sxp-blob = { workspace = true }
+sxp-cap = { workspace = true }
+sxp-ns = { workspace = true }
+blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }

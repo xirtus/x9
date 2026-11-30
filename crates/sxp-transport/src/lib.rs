@@ -1,0 +1,1960 @@
+//! Encrypted UDP + `Noise_IK_25519_ChaChaPoly_BLAKE2s` transport for SXP.
+//!
+//! Provides a lightweight, authenticated, end-to-end encrypted datagram transport
+//! with transparent fragmentation so large SXP frames (including 64 KiB
+//! `HashChunk` responses) traverse UDP cleanly even on macOS's 9216-byte default
+//! `net.inet.udp.maxdgram` limit.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use snow::StatelessTransportState;
+use sxp_blob::{BlobAssembler, Chunk};
+use sxp_wire::payload::{HashChunkResp, HashFetchReq};
+use sxp_wire::{FrameView, FrameWriter, Opcode, Status, WireError, FRAME_HEADER_LEN};
+use tokio::net::UdpSocket;
+use tokio::sync::{broadcast, oneshot};
+use tokio::task::JoinSet;
+
+pub mod discovery;
+pub mod gossip;
+pub mod swarm;
+
+/// Noise protocol pattern used by SXP UDP transport.
+pub const NOISE_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+
+/// Maximum plaintext bytes per UDP fragment (fits comfortably under macOS's 9216-byte UDP limit).
+const MAX_FRAG_PLAINTEXT: usize = 8192;
+/// Noise AEAD tag overhead (ChaCha20-Poly1305 = 16 bytes).
+const NOISE_TAG_LEN: usize = 16;
+/// Header length for `TAG_DATA`: `[tag:1][msg_id:4][frag_idx:2][frag_total:2][nonce:8]`.
+const DATA_HEADER_LEN: usize = 17;
+/// Maximum UDP datagram receive buffer size.
+const MAX_DATAGRAM_LEN: usize = DATA_HEADER_LEN + MAX_FRAG_PLAINTEXT + NOISE_TAG_LEN + 64;
+/// Maximum SXP response buffer size (128 KiB, accommodates 64 KiB `HashChunk` + headers).
+const MAX_FRAME_LEN: usize = 128 * 1024;
+
+const TAG_HANDSHAKE_INIT: u8 = 0x01;
+const TAG_HANDSHAKE_RESP: u8 = 0x02;
+const TAG_DATA: u8 = 0x03;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_MAX_RETRIES: usize = 3;
+const PUSH_CHANNEL_CAPACITY: usize = 256;
+
+const MIN_RTO_MS: f64 = 40.0;
+const MAX_RTO_MS: f64 = 2000.0;
+const INITIAL_SRTT_MS: f64 = 100.0;
+const INITIAL_RTTVAR_MS: f64 = 50.0;
+
+static NEXT_FETCH_SEQ: AtomicU64 = AtomicU64::new(0x4841_5348_0000_0001);
+
+/// WireGuard / RFC 6479 style O(1), zero-allocation 64-bit sliding anti-replay window.
+///
+/// Tracks the highest authenticated nonce seen (`last_seq`) and a 64-bit bitmap of
+/// received nonces in `[last_seq.saturating_sub(63), last_seq]`. Rejects duplicates
+/// and packets older than the 64-packet window while allowing out-of-order UDP delivery.
+#[derive(Debug, Clone, Default)]
+pub struct ReplayWindow {
+    last_seq: u64,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    /// Create a fresh, empty 64-bit sliding replay window.
+    pub const fn new() -> Self {
+        Self {
+            last_seq: 0,
+            bitmap: 0,
+        }
+    }
+
+    /// Return `true` if `nonce` would be accepted without mutating window state.
+    ///
+    /// Use this before AEAD decryption to drop replayed/stale packets cheaply while
+    /// preventing unauthenticated datagrams from advancing the window.
+    #[inline]
+    pub const fn would_accept(&self, nonce: u64) -> bool {
+        if nonce > self.last_seq {
+            return true;
+        }
+        let diff = self.last_seq - nonce;
+        if diff >= 64 {
+            return false;
+        }
+        (self.bitmap & (1u64 << diff)) == 0
+    }
+
+    /// Validate `nonce` against the 64-bit sliding window and mark it as seen.
+    ///
+    /// Returns `true` if `nonce` is fresh (in-order or out-of-order within 64 packets),
+    /// or `false` if it is a duplicate or older than `last_seq.saturating_sub(63)`.
+    #[inline]
+    pub fn check_and_update(&mut self, nonce: u64) -> bool {
+        if nonce > self.last_seq {
+            let shift = nonce - self.last_seq;
+            if shift >= 64 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.last_seq = nonce;
+            true
+        } else {
+            let diff = self.last_seq - nonce;
+            if diff >= 64 {
+                return false;
+            }
+            let mask = 1u64 << diff;
+            if (self.bitmap & mask) != 0 {
+                return false;
+            }
+            self.bitmap |= mask;
+            true
+        }
+    }
+}
+
+/// Jacobson/Karels (RFC 6298) EWMA round-trip time estimator.
+///
+/// Tracks smoothed RTT (`srtt`) and RTT variance (`rttvar`) and computes an adaptive
+/// retransmission timeout `rto = clamp(srtt + 4 * rttvar, 40ms, 2000ms)`.
+#[derive(Debug, Clone)]
+pub struct RttEstimator {
+    initialized: bool,
+    srtt_ms: f64,
+    rttvar_ms: f64,
+}
+
+impl Default for RttEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RttEstimator {
+    /// Create an uninitialized RTT estimator with conservative defaults.
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            srtt_ms: INITIAL_SRTT_MS,
+            rttvar_ms: INITIAL_RTTVAR_MS,
+        }
+    }
+
+    /// Record a new RTT measurement sample (RFC 6298: alpha = 1/8, beta = 1/4).
+    pub fn update(&mut self, sample: Duration) {
+        let r = sample.as_secs_f64() * 1000.0;
+        if !self.initialized {
+            self.srtt_ms = r;
+            self.rttvar_ms = r * 0.5;
+            self.initialized = true;
+        } else {
+            let err = (self.srtt_ms - r).abs();
+            self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * err;
+            self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * r;
+        }
+    }
+
+    /// Return the current smoothed RTT in milliseconds.
+    pub fn srtt_ms(&self) -> f64 {
+        self.srtt_ms
+    }
+
+    /// Return the current smoothed RTT as a [`Duration`].
+    pub fn srtt(&self) -> Duration {
+        Duration::from_secs_f64((self.srtt_ms / 1000.0).max(0.0))
+    }
+
+    /// Return the current RTT variance as a [`Duration`].
+    pub fn rttvar(&self) -> Duration {
+        Duration::from_secs_f64((self.rttvar_ms / 1000.0).max(0.0))
+    }
+
+    /// Compute the adaptive retransmission timeout:
+    /// `clamp(srtt + 4 * rttvar, 40ms, 2000ms)`.
+    pub fn rto(&self) -> Duration {
+        let rto_ms = (self.srtt_ms + 4.0 * self.rttvar_ms).clamp(MIN_RTO_MS, MAX_RTO_MS);
+        Duration::from_secs_f64(rto_ms / 1000.0)
+    }
+}
+
+/// Additive Increase / Multiplicative Decrease (AIMD) congestion window controller
+/// with slow start for parallel `hash://` swarm chunk fetching.
+#[derive(Debug, Clone)]
+pub struct CongestionController {
+    cwnd: f64,
+    min_cwnd: usize,
+    max_cwnd: usize,
+    ssthresh: f64,
+}
+
+impl Default for CongestionController {
+    fn default() -> Self {
+        Self::new(2, 32)
+    }
+}
+
+impl CongestionController {
+    /// Create a new AIMD [`CongestionController`] bounded by `[min_cwnd, max_cwnd]`.
+    pub fn new(min_cwnd: usize, max_cwnd: usize) -> Self {
+        let min_cwnd = min_cwnd.max(1);
+        let max_cwnd = max_cwnd.max(min_cwnd);
+        Self {
+            cwnd: min_cwnd as f64,
+            min_cwnd,
+            max_cwnd,
+            ssthresh: max_cwnd as f64,
+        }
+    }
+
+    /// Record a successful chunk ACK:
+    /// - Slow start (`cwnd < ssthresh`): `cwnd += 1.0`
+    /// - Congestion avoidance (`cwnd >= ssthresh`): `cwnd += 1.0 / cwnd`
+    /// Clamps `cwnd` to `[min_cwnd, max_cwnd]`.
+    pub fn on_ack(&mut self) {
+        if self.cwnd < self.ssthresh {
+            self.cwnd += 1.0;
+        } else {
+            self.cwnd += 1.0 / self.cwnd.max(1.0);
+        }
+        self.cwnd = self.cwnd.clamp(self.min_cwnd as f64, self.max_cwnd as f64);
+    }
+
+    /// Record a packet loss / retry / timeout:
+    /// `ssthresh = (cwnd / 2.0).max(min_cwnd as f64); cwnd = ssthresh;`.
+    pub fn on_loss(&mut self) {
+        self.ssthresh = (self.cwnd / 2.0).max(self.min_cwnd as f64);
+        self.cwnd = self.ssthresh;
+    }
+
+    /// Return the current integer concurrency window clamped to `[min_cwnd, max_cwnd]`.
+    pub fn window(&self) -> usize {
+        (self.cwnd.floor() as usize).clamp(self.min_cwnd, self.max_cwnd)
+    }
+
+    /// Return the current fractional congestion window.
+    pub fn cwnd(&self) -> f64 {
+        self.cwnd
+    }
+
+    /// Return the current slow-start threshold.
+    pub fn ssthresh(&self) -> f64 {
+        self.ssthresh
+    }
+}
+
+/// Errors returned by SXP encrypted UDP transport operations.
+#[derive(Debug)]
+pub enum TransportError {
+    Io(std::io::Error),
+    Noise(String),
+    Wire(WireError),
+    Timeout,
+    Protocol(String),
+    InvalidKey,
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Noise(msg) => write!(f, "Noise error: {msg}"),
+            Self::Wire(e) => write!(f, "Wire error: {e:?}"),
+            Self::Timeout => write!(f, "UDP transport request timed out"),
+            Self::Protocol(msg) => write!(f, "Transport protocol error: {msg}"),
+            Self::InvalidKey => write!(f, "Invalid Noise X25519 key"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+impl From<std::io::Error> for TransportError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<snow::Error> for TransportError {
+    fn from(e: snow::Error) -> Self {
+        Self::Noise(e.to_string())
+    }
+}
+
+impl From<WireError> for TransportError {
+    fn from(e: WireError) -> Self {
+        Self::Wire(e)
+    }
+}
+
+/// Static X25519 keypair for `Noise_IK_25519_ChaChaPoly_BLAKE2s`.
+#[derive(Clone)]
+pub struct Keypair {
+    pub private: [u8; 32],
+    pub public: [u8; 32],
+}
+
+impl fmt::Debug for Keypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keypair")
+            .field("public", &encode_hex(&self.public))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Keypair {
+    /// Generate a fresh X25519 Noise static keypair.
+    pub fn generate() -> Result<Self, TransportError> {
+        let builder = snow::Builder::new(NOISE_PATTERN.parse()?);
+        let kp = builder.generate_keypair()?;
+        if kp.private.len() != 32 || kp.public.len() != 32 {
+            return Err(TransportError::InvalidKey);
+        }
+        let mut private = [0u8; 32];
+        let mut public = [0u8; 32];
+        private.copy_from_slice(&kp.private);
+        public.copy_from_slice(&kp.public);
+        Ok(Self { private, public })
+    }
+
+    /// Construct a keypair from raw 32-byte private and public key arrays.
+    pub fn from_bytes(private: [u8; 32], public: [u8; 32]) -> Self {
+        Self { private, public }
+    }
+
+    /// Serialize keypair as 64 bytes (`[private: 32][public: 32]`).
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out[0..32].copy_from_slice(&self.private);
+        out[32..64].copy_from_slice(&self.public);
+        out
+    }
+
+    /// Deserialize keypair from a 64-byte slice (`[private: 32][public: 32]`).
+    pub fn from_slice(src: &[u8]) -> Result<Self, TransportError> {
+        if src.len() != 64 {
+            return Err(TransportError::InvalidKey);
+        }
+        let mut private = [0u8; 32];
+        let mut public = [0u8; 32];
+        private.copy_from_slice(&src[0..32]);
+        public.copy_from_slice(&src[32..64]);
+        Ok(Self { private, public })
+    }
+
+    /// Encode the 32-byte static public key as 64 lowercase hex characters.
+    pub fn public_hex(&self) -> String {
+        encode_hex(&self.public)
+    }
+}
+
+/// Encode raw bytes as lowercase hex.
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Parse a 64-character hex string into a 32-byte X25519 public key.
+pub fn parse_pubkey_hex(hex: &str) -> Result<[u8; 32], TransportError> {
+    let bytes = hex.trim().as_bytes();
+    if bytes.len() != 64 {
+        return Err(TransportError::InvalidKey);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2]).ok_or(TransportError::InvalidKey)?;
+        let lo = hex_nibble(bytes[i * 2 + 1]).ok_or(TransportError::InvalidKey)?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+struct PartialMessage {
+    total: u16,
+    received: u16,
+    frags: Vec<Option<Vec<u8>>>,
+}
+
+impl PartialMessage {
+    fn new(total: u16) -> Self {
+        Self {
+            total,
+            received: 0,
+            frags: vec![None; total as usize],
+        }
+    }
+
+    fn insert(&mut self, idx: u16, data: Vec<u8>) -> Option<Vec<u8>> {
+        let i = idx as usize;
+        if i >= self.frags.len() {
+            return None;
+        }
+        if self.frags[i].is_none() {
+            self.frags[i] = Some(data);
+            self.received += 1;
+        }
+        if self.received == self.total {
+            let total_len: usize = self
+                .frags
+                .iter()
+                .map(|f| f.as_ref().map_or(0, Vec::len))
+                .sum();
+            let mut out = Vec::with_capacity(total_len);
+            for frag in &mut self.frags {
+                if let Some(bytes) = frag.take() {
+                    out.extend_from_slice(&bytes);
+                }
+            }
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+fn extract_frame_seq(frame: &[u8]) -> Result<u64, TransportError> {
+    if frame.len() < FRAME_HEADER_LEN {
+        return Err(TransportError::Wire(WireError::BufferTooSmall));
+    }
+    Ok(u64::from_le_bytes([
+        frame[24], frame[25], frame[26], frame[27], frame[28], frame[29], frame[30], frame[31],
+    ]))
+}
+
+async fn send_fragmented(
+    socket: &UdpSocket,
+    target: Option<SocketAddr>,
+    transport: &StatelessTransportState,
+    msg_id: u32,
+    next_nonce: &AtomicU64,
+    frame: &[u8],
+) -> Result<(), TransportError> {
+    let chunks: Vec<&[u8]> = if frame.is_empty() {
+        vec![&[]]
+    } else {
+        frame.chunks(MAX_FRAG_PLAINTEXT).collect()
+    };
+    let frag_total = u16::try_from(chunks.len())
+        .map_err(|_| TransportError::Protocol("frame exceeds max fragment count".into()))?;
+
+    let mut pkt = vec![0u8; DATA_HEADER_LEN + MAX_FRAG_PLAINTEXT + NOISE_TAG_LEN];
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let nonce = next_nonce.fetch_add(1, Ordering::Relaxed);
+
+        let ct_len = transport.write_message(nonce, chunk, &mut pkt[DATA_HEADER_LEN..])?;
+        pkt[0] = TAG_DATA;
+        pkt[1..5].copy_from_slice(&msg_id.to_le_bytes());
+        pkt[5..7].copy_from_slice(&(idx as u16).to_le_bytes());
+        pkt[7..9].copy_from_slice(&frag_total.to_le_bytes());
+        pkt[9..17].copy_from_slice(&nonce.to_le_bytes());
+
+        let total_pkt_len = DATA_HEADER_LEN + ct_len;
+        match target {
+            Some(addr) => {
+                socket.send_to(&pkt[..total_pkt_len], addr).await?;
+            }
+            None => {
+                socket.send(&pkt[..total_pkt_len]).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decrypt_fragment(
+    transport: &StatelessTransportState,
+    replay: &mut ReplayWindow,
+    pkt: &[u8],
+) -> Result<(u32, u16, u16, Vec<u8>), TransportError> {
+    if pkt.len() < DATA_HEADER_LEN + NOISE_TAG_LEN || pkt[0] != TAG_DATA {
+        return Err(TransportError::Protocol("truncated or invalid data packet".into()));
+    }
+    let msg_id = u32::from_le_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+    let frag_idx = u16::from_le_bytes([pkt[5], pkt[6]]);
+    let frag_total = u16::from_le_bytes([pkt[7], pkt[8]]);
+    if frag_total == 0 || frag_idx >= frag_total {
+        return Err(TransportError::Protocol("invalid fragment header".into()));
+    }
+    let nonce = u64::from_le_bytes([
+        pkt[9], pkt[10], pkt[11], pkt[12], pkt[13], pkt[14], pkt[15], pkt[16],
+    ]);
+    // Fast-reject replayed or stale nonces before AEAD decryption without mutating state.
+    if !replay.would_accept(nonce) {
+        return Err(TransportError::Protocol("replayed or stale nonce".into()));
+    }
+    let ciphertext = &pkt[DATA_HEADER_LEN..];
+    let mut plaintext = vec![0u8; ciphertext.len()];
+    let pt_len = transport.read_message(nonce, ciphertext, &mut plaintext)?;
+    // Only advance the anti-replay window after Noise AEAD authentication succeeds.
+    if !replay.check_and_update(nonce) {
+        return Err(TransportError::Protocol("replayed or stale nonce".into()));
+    }
+    plaintext.truncate(pt_len);
+    Ok((msg_id, frag_idx, frag_total, plaintext))
+}
+
+#[derive(Clone)]
+struct PeerTx {
+    transport: Arc<StatelessTransportState>,
+    next_send_nonce: Arc<AtomicU64>,
+    next_msg_id: Arc<AtomicU32>,
+}
+
+struct PeerSession {
+    tx: PeerTx,
+    replay: ReplayWindow,
+    partial: HashMap<u32, PartialMessage>,
+}
+
+/// Cloneable handle for pushing unsolicited `FLAG_STREAM_PUSH` (`StreamData`) frames
+/// from [`SxpUdpServer`] to connected Noise_IK UDP peers with zero polling.
+#[derive(Clone)]
+pub struct PushHandle {
+    socket: Arc<UdpSocket>,
+    peers: Arc<Mutex<HashMap<SocketAddr, PeerTx>>>,
+}
+
+/// Alias for [`PushHandle`].
+pub type ServerPushHandle = PushHandle;
+
+impl PushHandle {
+    /// Return the addresses of all currently authenticated UDP peers.
+    pub fn connected_peers(&self) -> Vec<SocketAddr> {
+        let map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        map.keys().copied().collect()
+    }
+
+    /// Encrypt, fragment, and push an SXP frame (e.g. `FLAG_STREAM_PUSH` + `StreamData`)
+    /// directly to `peer` using its live `Noise_IK` session state.
+    pub async fn push_to(&self, peer: SocketAddr, frame: &[u8]) -> Result<(), TransportError> {
+        let peer_tx = {
+            let map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&peer).cloned()
+        }
+        .ok_or_else(|| TransportError::Protocol(format!("unknown or disconnected peer {peer}")))?;
+
+        let msg_id = peer_tx.next_msg_id.fetch_add(1, Ordering::Relaxed);
+        send_fragmented(
+            &self.socket,
+            Some(peer),
+            &peer_tx.transport,
+            msg_id,
+            &peer_tx.next_send_nonce,
+            frame,
+        )
+        .await
+    }
+
+    /// Broadcast an encrypted SXP push frame to all connected peers.
+    /// Returns the number of peers to which the frame was successfully transmitted.
+    pub async fn broadcast_push(&self, frame: &[u8]) -> usize {
+        let snapshot: Vec<(SocketAddr, PeerTx)> = {
+            let map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter().map(|(&addr, tx)| (addr, tx.clone())).collect()
+        };
+        let mut delivered = 0usize;
+        for (addr, peer_tx) in snapshot {
+            let msg_id = peer_tx.next_msg_id.fetch_add(1, Ordering::Relaxed);
+            if send_fragmented(
+                &self.socket,
+                Some(addr),
+                &peer_tx.transport,
+                msg_id,
+                &peer_tx.next_send_nonce,
+                frame,
+            )
+            .await
+            .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+}
+
+/// Encrypted UDP + `Noise_IK` server for SXP frames.
+pub struct SxpUdpServer {
+    socket: Arc<UdpSocket>,
+    keypair: Keypair,
+    peer_registry: Arc<Mutex<HashMap<SocketAddr, PeerTx>>>,
+}
+
+impl SxpUdpServer {
+    /// Bind a UDP socket on `addr` using the provided Noise static [`Keypair`].
+    pub async fn bind(addr: &str, keypair: Keypair) -> Result<Self, TransportError> {
+        let socket = Arc::new(UdpSocket::bind(addr).await?);
+        Ok(Self {
+            socket,
+            keypair,
+            peer_registry: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Return the local bound UDP socket address.
+    pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
+        Ok(self.socket.local_addr()?)
+    }
+
+    /// Return this server's 32-byte Noise X25519 static public key.
+    pub fn public_key(&self) -> [u8; 32] {
+        self.keypair.public
+    }
+
+    /// Return a cloneable [`PushHandle`] for pushing unsolicited `FLAG_STREAM_PUSH`
+    /// frames to connected peers over encrypted UDP.
+    pub fn push_handle(&self) -> PushHandle {
+        PushHandle {
+            socket: Arc::clone(&self.socket),
+            peers: Arc::clone(&self.peer_registry),
+        }
+    }
+
+    /// Run the server loop: perform `Noise_IK` handshakes per peer, decrypt incoming
+    /// SXP binary frames with anti-replay protection, dispatch them concurrently to
+    /// `handler`, and send encrypted responses back without blocking other peers or
+    /// in-flight requests.
+    pub async fn serve<F>(&self, handler: F) -> Result<(), TransportError>
+    where
+        F: Fn(&[u8], &mut [u8]) -> Result<usize, WireError> + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        let mut peers: HashMap<SocketAddr, PeerSession> = HashMap::new();
+        let mut rx_buf = vec![0u8; MAX_DATAGRAM_LEN];
+        let mut hs_payload = [0u8; 256];
+        let mut hs_resp = [0u8; 256];
+
+        loop {
+            let (n, peer_addr) = self.socket.recv_from(&mut rx_buf).await?;
+            if n == 0 {
+                continue;
+            }
+            let pkt = &rx_buf[..n];
+            match pkt[0] {
+                TAG_HANDSHAKE_INIT => {
+                    let builder = snow::Builder::new(NOISE_PATTERN.parse()?);
+                    let mut responder = builder
+                        .local_private_key(&self.keypair.private)
+                        .build_responder()?;
+                    if responder.read_message(&pkt[1..], &mut hs_payload).is_err() {
+                        continue;
+                    }
+                    hs_resp[0] = TAG_HANDSHAKE_RESP;
+                    let Ok(resp_len) = responder.write_message(&[], &mut hs_resp[1..]) else {
+                        continue;
+                    };
+                    let Ok(transport) = responder.into_stateless_transport_mode() else {
+                        continue;
+                    };
+                    let peer_tx = PeerTx {
+                        transport: Arc::new(transport),
+                        next_send_nonce: Arc::new(AtomicU64::new(0)),
+                        next_msg_id: Arc::new(AtomicU32::new(1)),
+                    };
+                    {
+                        let mut reg = self.peer_registry.lock().unwrap_or_else(|e| e.into_inner());
+                        reg.insert(peer_addr, peer_tx.clone());
+                    }
+                    peers.insert(
+                        peer_addr,
+                        PeerSession {
+                            tx: peer_tx,
+                            replay: ReplayWindow::new(),
+                            partial: HashMap::new(),
+                        },
+                    );
+                    let resp_bytes = hs_resp[..1 + resp_len].to_vec();
+                    let sock = Arc::clone(&self.socket);
+                    tokio::spawn(async move {
+                        let _ = sock.send_to(&resp_bytes, peer_addr).await;
+                    });
+                }
+                TAG_DATA => {
+                    let Some(peer) = peers.get_mut(&peer_addr) else {
+                        continue;
+                    };
+                    let Ok((msg_id, frag_idx, frag_total, plaintext)) =
+                        decrypt_fragment(&peer.tx.transport, &mut peer.replay, pkt)
+                    else {
+                        continue;
+                    };
+
+                    let complete_frame = if frag_total == 1 {
+                        Some(plaintext)
+                    } else {
+                        // Cap in-flight partial messages per peer to bound memory.
+                        if peer.partial.len() > 64 && !peer.partial.contains_key(&msg_id) {
+                            peer.partial.clear();
+                        }
+                        let entry = peer
+                            .partial
+                            .entry(msg_id)
+                            .or_insert_with(|| PartialMessage::new(frag_total));
+                        let done = entry.insert(frag_idx, plaintext);
+                        if done.is_some() {
+                            peer.partial.remove(&msg_id);
+                        }
+                        done
+                    };
+
+                    if let Some(req_frame) = complete_frame {
+                        let sock = Arc::clone(&self.socket);
+                        let transport = Arc::clone(&peer.tx.transport);
+                        let next_send_nonce = Arc::clone(&peer.tx.next_send_nonce);
+                        let next_msg_id = Arc::clone(&peer.tx.next_msg_id);
+                        let handler = Arc::clone(&handler);
+
+                        tokio::spawn(async move {
+                            let mut resp_buf = vec![0u8; MAX_FRAME_LEN];
+                            if let Ok(resp_len) = handler(&req_frame, &mut resp_buf) {
+                                let resp_msg_id = next_msg_id.fetch_add(1, Ordering::Relaxed);
+                                let _ = send_fragmented(
+                                    &sock,
+                                    Some(peer_addr),
+                                    &transport,
+                                    resp_msg_id,
+                                    &next_send_nonce,
+                                    &resp_buf[..resp_len],
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+struct PendingGuard<'a> {
+    pending: &'a Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>,
+    seq: u64,
+    active: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.seq);
+        }
+    }
+}
+
+/// Encrypted UDP + `Noise_IK` client with `FrameHeader::seq`-multiplexed async concurrency,
+/// anti-replay protection, adaptive Jacobson/Karels SRTT, and unsolicited `FLAG_STREAM_PUSH`
+/// subscription support.
+///
+/// Multiple concurrent tasks sharing `&SxpUdpClient` (or `Arc<SxpUdpClient>`) can keep
+/// many encrypted SXP requests in flight simultaneously with zero head-of-line blocking.
+pub struct SxpUdpClient {
+    socket: Arc<UdpSocket>,
+    local_keypair: Keypair,
+    transport: Arc<StatelessTransportState>,
+    next_send_nonce: AtomicU64,
+    next_msg_id: AtomicU32,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>>,
+    push_tx: broadcast::Sender<Vec<u8>>,
+    rtt: Arc<Mutex<RttEstimator>>,
+    rx_task: tokio::task::JoinHandle<()>,
+    timeout_override: Option<Duration>,
+    max_retries: usize,
+}
+
+impl Drop for SxpUdpClient {
+    fn drop(&mut self) {
+        self.rx_task.abort();
+    }
+}
+
+impl SxpUdpClient {
+    /// Connect to `server_addr` authenticated by `server_pubkey`, generating an ephemeral
+    /// local static keypair and completing the `Noise_IK` handshake.
+    pub async fn connect(
+        server_addr: SocketAddr,
+        server_pubkey: [u8; 32],
+    ) -> Result<Self, TransportError> {
+        let local_keypair = Keypair::generate()?;
+        Self::connect_with_keypair(server_addr, server_pubkey, local_keypair).await
+    }
+
+    /// Connect to `server_addr` using an explicit local [`Keypair`].
+    pub async fn connect_with_keypair(
+        server_addr: SocketAddr,
+        server_pubkey: [u8; 32],
+        local_keypair: Keypair,
+    ) -> Result<Self, TransportError> {
+        let bind_addr = if server_addr.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = UdpSocket::bind(bind_addr).await?;
+        socket.connect(server_addr).await?;
+
+        let builder = snow::Builder::new(NOISE_PATTERN.parse()?);
+        let mut initiator = builder
+            .local_private_key(&local_keypair.private)
+            .remote_public_key(&server_pubkey)
+            .build_initiator()?;
+
+        let mut init_pkt = [0u8; 256];
+        init_pkt[0] = TAG_HANDSHAKE_INIT;
+        let msg1_len = initiator.write_message(&[], &mut init_pkt[1..])?;
+
+        let mut rx_buf = [0u8; 256];
+        let mut payload_buf = [0u8; 256];
+
+        for attempt in 0..DEFAULT_MAX_RETRIES {
+            let hs_start = Instant::now();
+            socket.send(&init_pkt[..1 + msg1_len]).await?;
+            match tokio::time::timeout(DEFAULT_TIMEOUT, socket.recv(&mut rx_buf)).await {
+                Ok(Ok(n)) if n > 1 && rx_buf[0] == TAG_HANDSHAKE_RESP => {
+                    let hs_rtt = hs_start.elapsed();
+                    initiator.read_message(&rx_buf[1..n], &mut payload_buf)?;
+                    let transport = Arc::new(initiator.into_stateless_transport_mode()?);
+                    let socket = Arc::new(socket);
+                    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
+                        Arc::new(Mutex::new(HashMap::new()));
+                    let (push_tx, _) = broadcast::channel(PUSH_CHANNEL_CAPACITY);
+                    let mut rtt_est = RttEstimator::new();
+                    if attempt == 0 {
+                        rtt_est.update(hs_rtt);
+                    }
+                    let rtt = Arc::new(Mutex::new(rtt_est));
+
+                    let rx_socket = Arc::clone(&socket);
+                    let rx_transport = Arc::clone(&transport);
+                    let rx_pending = Arc::clone(&pending);
+                    let rx_push_tx = push_tx.clone();
+                    let rx_task = tokio::spawn(async move {
+                        let mut rx_buf = vec![0u8; MAX_DATAGRAM_LEN];
+                        let mut partials: HashMap<u32, PartialMessage> = HashMap::new();
+                        let mut replay = ReplayWindow::new();
+
+                        loop {
+                            let Ok(n) = rx_socket.recv(&mut rx_buf).await else {
+                                break;
+                            };
+                            if n == 0 || rx_buf[0] != TAG_DATA {
+                                continue;
+                            }
+                            let Ok((resp_msg_id, frag_idx, frag_total, plaintext)) =
+                                decrypt_fragment(&rx_transport, &mut replay, &rx_buf[..n])
+                            else {
+                                continue;
+                            };
+
+                            let complete_frame = if frag_total == 1 {
+                                Some(plaintext)
+                            } else {
+                                if partials.len() > 64 && !partials.contains_key(&resp_msg_id) {
+                                    partials.clear();
+                                }
+                                let entry = partials
+                                    .entry(resp_msg_id)
+                                    .or_insert_with(|| PartialMessage::new(frag_total));
+                                let done = entry.insert(frag_idx, plaintext);
+                                if done.is_some() {
+                                    partials.remove(&resp_msg_id);
+                                }
+                                done
+                            };
+
+                            if let Some(frame) = complete_frame {
+                                if frame.len() >= FRAME_HEADER_LEN
+                                    && (frame[5] & sxp_wire::flags::STREAM_PUSH) != 0
+                                {
+                                    let _ = rx_push_tx.send(frame);
+                                } else if let Ok(seq) = extract_frame_seq(&frame) {
+                                    let tx = {
+                                        let mut map =
+                                            rx_pending.lock().unwrap_or_else(|e| e.into_inner());
+                                        map.remove(&seq)
+                                    };
+                                    if let Some(tx) = tx {
+                                        let _ = tx.send(frame);
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    return Ok(Self {
+                        socket,
+                        local_keypair,
+                        transport,
+                        next_send_nonce: AtomicU64::new(0),
+                        next_msg_id: AtomicU32::new(1),
+                        pending,
+                        push_tx,
+                        rtt,
+                        rx_task,
+                        timeout_override: None,
+                        max_retries: DEFAULT_MAX_RETRIES,
+                    });
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => return Err(TransportError::Io(e)),
+                Err(_) if attempt + 1 < DEFAULT_MAX_RETRIES => continue,
+                Err(_) => return Err(TransportError::Timeout),
+            }
+        }
+
+        Err(TransportError::Timeout)
+    }
+
+    /// Return this client's local X25519 public key.
+    pub fn local_public_key(&self) -> [u8; 32] {
+        self.local_keypair.public
+    }
+
+    /// Return the current Jacobson/Karels smoothed RTT in milliseconds.
+    pub fn srtt_ms(&self) -> f64 {
+        self.rtt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .srtt_ms()
+    }
+
+    /// Return the current adaptive retransmission timeout (`clamp(srtt + 4*rttvar, 40ms, 2000ms)`).
+    pub fn current_rto(&self) -> Duration {
+        self.rtt.lock().unwrap_or_else(|e| e.into_inner()).rto()
+    }
+
+    /// Subscribe to unsolicited server-pushed `FLAG_STREAM_PUSH` frames (`StreamData`).
+    ///
+    /// Multiple subscribers can independently receive every pushed frame over the
+    /// encrypted `Noise_IK` UDP channel with zero polling.
+    pub fn subscribe_pushes(&self) -> broadcast::Receiver<Vec<u8>> {
+        self.push_tx.subscribe()
+    }
+
+    /// Configure an explicit per-attempt timeout override and retry count.
+    pub fn set_retry_policy(&mut self, timeout: Duration, max_retries: usize) {
+        self.timeout_override = Some(timeout);
+        self.max_retries = max_retries.max(1);
+    }
+
+    /// Encrypt `frame`, transmit it over UDP, and wait for the decrypted SXP response frame
+    /// matching `FrameHeader::seq` (with adaptive SRTT timeout + retry and zero head-of-line blocking).
+    pub async fn send_frame(&self, frame: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let seq = extract_frame_seq(frame)?;
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(seq, tx);
+        }
+        let mut guard = PendingGuard {
+            pending: &self.pending,
+            seq,
+            active: true,
+        };
+
+        for attempt in 0..self.max_retries {
+            let msg_id = self.next_msg_id.fetch_add(1, Ordering::Relaxed);
+            let attempt_timeout = match self.timeout_override {
+                Some(explicit) => explicit,
+                None => {
+                    let base = self.current_rto();
+                    let factor = 1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX);
+                    base.saturating_mul(factor)
+                        .min(Duration::from_millis(MAX_RTO_MS as u64))
+                }
+            };
+
+            let send_start = Instant::now();
+            send_fragmented(
+                &self.socket,
+                None,
+                &self.transport,
+                msg_id,
+                &self.next_send_nonce,
+                frame,
+            )
+            .await?;
+
+            match tokio::time::timeout(attempt_timeout, &mut rx).await {
+                Ok(Ok(resp_frame)) => {
+                    // Karn's algorithm: only update SRTT on unambiguous first-attempt completions.
+                    if attempt == 0 {
+                        let sample = send_start.elapsed();
+                        let mut rtt = self.rtt.lock().unwrap_or_else(|e| e.into_inner());
+                        rtt.update(sample);
+                    }
+                    guard.active = false;
+                    return Ok(resp_frame);
+                }
+                Ok(Err(_)) => {
+                    guard.active = false;
+                    return Err(TransportError::Protocol(
+                        "UDP client background receiver closed".into(),
+                    ));
+                }
+                Err(_) if attempt + 1 < self.max_retries => continue,
+                Err(_) => return Err(TransportError::Timeout),
+            }
+        }
+
+        Err(TransportError::Timeout)
+    }
+}
+
+async fn fetch_hash_chunk(
+    client: &SxpUdpClient,
+    digest: [u8; 32],
+    chunk_index: u32,
+) -> Result<Chunk, TransportError> {
+    let mut hash_req = [0u8; HashFetchReq::ENCODED_LEN];
+    HashFetchReq {
+        digest,
+        chunk_index,
+    }
+    .encode(&mut hash_req)?;
+
+    let seq = NEXT_FETCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut frame_buf = [0u8; 128];
+    let mut writer = FrameWriter::new(&mut frame_buf, 0x4841_5348, seq, 0, 0)?;
+    writer.push_op(Opcode::HashFetch, 0, Status::Ok, &hash_req)?;
+    let frame_len = writer.finish()?;
+
+    let resp_bytes = client.send_frame(&frame_buf[..frame_len]).await?;
+    let resp_bytes = if resp_bytes.len() >= FRAME_HEADER_LEN
+        && (resp_bytes[5] & sxp_wire::flags::COMPRESSED) != 0
+    {
+        let mut decomp = vec![0u8; MAX_FRAME_LEN];
+        let n = sxp_wire::decompress_frame_payload(&resp_bytes, &mut decomp)?;
+        decomp.truncate(n);
+        decomp
+    } else {
+        resp_bytes
+    };
+    let resp_view = FrameView::parse_and_validate(&resp_bytes)?;
+    let op = resp_view
+        .ops()
+        .next()
+        .ok_or_else(|| TransportError::Protocol("empty HashChunk response".into()))?;
+
+    if op.header.opcode_enum()? != Opcode::HashChunk {
+        return Err(TransportError::Protocol(
+            "unexpected opcode in HashFetch response".into(),
+        ));
+    }
+    let status = Status::from_u16(op.header.status);
+    if status != Status::Ok {
+        return Err(TransportError::Protocol(format!(
+            "peer returned status {status:?} for chunk {chunk_index}"
+        )));
+    }
+
+    let chunk_resp = HashChunkResp::decode(op.body)?;
+    if chunk_resp.digest != digest || chunk_resp.chunk_index != chunk_index {
+        return Err(TransportError::Protocol(
+            "peer returned mismatched digest or chunk_index".into(),
+        ));
+    }
+
+    Ok(Chunk {
+        root_hash: chunk_resp.digest,
+        index: chunk_resp.chunk_index,
+        total_chunks: chunk_resp.total_chunks,
+        data: chunk_resp.data.to_vec(),
+    })
+}
+
+/// Fetch a content-addressed BLAKE3 blob over one or more connected [`SxpUdpClient`]s
+/// using lowest-SRTT peer ordering and an adaptive AIMD [`CongestionController`] window
+/// (`window.clamp(1, 32)` max concurrent in-flight `HashFetch` requests), then reassemble
+/// in order and verify the full BLAKE3 digest.
+pub async fn fetch_blob_parallel(
+    clients: &[Arc<SxpUdpClient>],
+    digest: [u8; 32],
+    window: usize,
+) -> Result<Vec<u8>, TransportError> {
+    fetch_blob_resumable(clients, digest, window, Vec::new()).await
+}
+
+/// Resumable parallel BLAKE3 blob fetcher with lowest-SRTT peer prioritization and
+/// AIMD congestion control ([`CongestionController`]).
+///
+/// Seeds [`BlobAssembler`] with `existing_chunks` (skipping already-downloaded chunks),
+/// sorts `clients` by `srtt_ms()` ascending so the lowest-latency peer gets priority,
+/// fetches only `missing_chunks()` using the adaptive AIMD window (`on_ack` on chunk
+/// success, `on_loss` on retry/timeout), and verifies the complete BLAKE3 digest.
+pub async fn fetch_blob_resumable(
+    clients: &[Arc<SxpUdpClient>],
+    digest: [u8; 32],
+    max_window: usize,
+    existing_chunks: Vec<(u32, Vec<u8>)>,
+) -> Result<Vec<u8>, TransportError> {
+    if clients.is_empty() {
+        return Err(TransportError::Protocol(
+            "fetch_blob_resumable requires at least one client".into(),
+        ));
+    }
+
+    // Index any pre-existing chunks for O(1) lookup.
+    let mut existing_map: HashMap<u32, Vec<u8>> = HashMap::with_capacity(existing_chunks.len());
+    for (idx, data) in existing_chunks {
+        existing_map.insert(idx, data);
+    }
+
+    // Fast path: if existing_chunks already form a complete, valid blob, verify and return
+    // with zero network requests.
+    if !existing_map.is_empty() {
+        let count = existing_map.len() as u32;
+        if (0..count).all(|i| existing_map.contains_key(&i)) {
+            let total_len: usize = existing_map.values().map(Vec::len).sum();
+            let mut assembled = Vec::with_capacity(total_len);
+            for i in 0..count {
+                if let Some(data) = existing_map.get(&i) {
+                    assembled.extend_from_slice(data);
+                }
+            }
+            if sxp_blob::verify_blob(&digest, &assembled) {
+                return Ok(assembled);
+            }
+        }
+    }
+
+    // Sort peers by smoothed RTT ascending so the lowest-latency peer (e.g. LAN vs WAN)
+    // gets priority for both probing and chunk dispatch.
+    let mut sorted_clients: Vec<Arc<SxpUdpClient>> = clients.to_vec();
+    sorted_clients.sort_by(|a, b| a.srtt_ms().total_cmp(&b.srtt_ms()));
+
+    let max_window = max_window.clamp(1, 32);
+    let min_cwnd = 2.min(max_window);
+    let mut cc = CongestionController::new(min_cwnd, max_window);
+
+    // 1. Probe the first missing chunk index to discover `total_chunks` without
+    //    re-downloading any chunk already present in `existing_chunks`.
+    let probe_idx = (0u32..)
+        .find(|idx| !existing_map.contains_key(idx))
+        .unwrap_or(0);
+
+    let mut probe_chunk: Option<Chunk> = None;
+    let mut last_err: Option<TransportError> = None;
+    for client in &sorted_clients {
+        match fetch_hash_chunk(client, digest, probe_idx).await {
+            Ok(c) => {
+                cc.on_ack();
+                probe_chunk = Some(c);
+                break;
+            }
+            Err(e) => {
+                cc.on_loss();
+                last_err = Some(e);
+            }
+        }
+    }
+
+    // Fallback: if `probe_idx > 0` failed (e.g. all indices were seeded but corrupted),
+    // probe chunk 0 to learn `total_chunks`.
+    if probe_chunk.is_none() && probe_idx > 0 {
+        for client in &sorted_clients {
+            match fetch_hash_chunk(client, digest, 0).await {
+                Ok(c) => {
+                    cc.on_ack();
+                    probe_chunk = Some(c);
+                    break;
+                }
+                Err(e) => {
+                    cc.on_loss();
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let probe_chunk = match probe_chunk {
+        Some(c) => c,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                TransportError::Protocol(format!("failed to fetch probe chunk {probe_idx}"))
+            }));
+        }
+    };
+
+    let total_chunks = probe_chunk.total_chunks;
+    if total_chunks == 0 {
+        return Err(TransportError::Protocol(
+            "peer returned chunk with total_chunks == 0".into(),
+        ));
+    }
+
+    // 2. Seed `BlobAssembler` with valid pre-existing chunks + the probed chunk.
+    let mut assembler = BlobAssembler::new(digest, total_chunks);
+    for (idx, data) in existing_map {
+        if idx < total_chunks && idx != probe_chunk.index {
+            let _ = assembler.push_chunk(Chunk {
+                root_hash: digest,
+                index: idx,
+                total_chunks,
+                data,
+            });
+        }
+    }
+    assembler
+        .push_chunk(probe_chunk)
+        .map_err(|e| TransportError::Protocol(e.to_string()))?;
+
+    if assembler.is_complete() {
+        return assembler
+            .finalize(&digest)
+            .map_err(|e| TransportError::Protocol(e.to_string()));
+    }
+
+    // 3. Fetch only `missing_chunks()` using the adaptive AIMD congestion window and
+    //    lowest-SRTT peer selection with automatic retry/failover on error.
+    let mut pending: VecDeque<u32> = assembler.missing_chunks().into_iter().collect();
+    let mut in_flight_per_peer = vec![0usize; sorted_clients.len()];
+    let mut chunk_attempts: HashMap<u32, usize> = HashMap::new();
+    let mut last_failed_peer: HashMap<u32, usize> = HashMap::new();
+    let max_chunk_attempts = DEFAULT_MAX_RETRIES.max(sorted_clients.len().saturating_mul(2));
+    let mut in_flight: JoinSet<(u32, usize, Result<Chunk, TransportError>)> = JoinSet::new();
+
+    while !pending.is_empty() || !in_flight.is_empty() {
+        while in_flight.len() < cc.window() {
+            let Some(chunk_idx) = pending.pop_front() else {
+                break;
+            };
+            let avoid = last_failed_peer.get(&chunk_idx).copied();
+            let peer_idx = select_srtt_peer(&in_flight_per_peer, avoid);
+            in_flight_per_peer[peer_idx] += 1;
+            let client = Arc::clone(&sorted_clients[peer_idx]);
+            in_flight.spawn(async move {
+                let res = fetch_hash_chunk(&client, digest, chunk_idx).await;
+                (chunk_idx, peer_idx, res)
+            });
+        }
+
+        if let Some(joined) = in_flight.join_next().await {
+            let (chunk_idx, peer_idx, res) = joined.map_err(|e| {
+                TransportError::Protocol(format!("parallel chunk fetch task panicked: {e}"))
+            })?;
+            in_flight_per_peer[peer_idx] = in_flight_per_peer[peer_idx].saturating_sub(1);
+
+            match res {
+                Ok(chunk) => {
+                    cc.on_ack();
+                    assembler
+                        .push_chunk(chunk)
+                        .map_err(|e| TransportError::Protocol(e.to_string()))?;
+                }
+                Err(e) => {
+                    cc.on_loss();
+                    last_failed_peer.insert(chunk_idx, peer_idx);
+                    let tries = chunk_attempts.entry(chunk_idx).or_insert(0);
+                    *tries += 1;
+                    if *tries >= max_chunk_attempts {
+                        return Err(e);
+                    }
+                    pending.push_back(chunk_idx);
+                }
+            }
+        }
+    }
+
+    // 4. Reassemble all chunks in order and verify the full BLAKE3 digest.
+    assembler
+        .finalize(&digest)
+        .map_err(|e| TransportError::Protocol(e.to_string()))
+}
+
+/// Select the peer with the lowest `(avoided, in_flight_count, srtt_rank)` tuple.
+/// Because `sorted_clients` is already ordered by `srtt_ms()` ascending, lower indices
+/// have lower latency and receive priority on ties.
+fn select_srtt_peer(in_flight_per_peer: &[usize], avoid_peer: Option<usize>) -> usize {
+    if in_flight_per_peer.len() <= 1 {
+        return 0;
+    }
+    let mut best_idx = 0usize;
+    let mut best_score = (true, usize::MAX, usize::MAX);
+    for (idx, &in_flight) in in_flight_per_peer.iter().enumerate() {
+        let avoided = avoid_peer == Some(idx);
+        let score = (avoided, in_flight, idx);
+        if score < best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use sxp_cap::{CapToken, NodeId, Rights};
+    use sxp_ns::{MemNamespace, Session};
+    use sxp_wire::payload::{ReadReq, WalkReq};
+    use sxp_wire::{FrameView, FrameWriter, Opcode, Status};
+
+    #[tokio::test]
+    async fn noise_ik_udp_pipelined_walk_read_clunk_roundtrip() {
+        let server_kp = Keypair::generate().unwrap();
+        let server_pub = server_kp.public;
+        let server = SxpUdpServer::bind("127.0.0.1:0", server_kp).await.unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let mut ns = MemNamespace::new();
+        ns.insert("/telemetry/temp", b"63.4C".to_vec());
+        // Also test a large >64 KiB file to verify transparent UDP fragmentation!
+        let large_payload: Vec<u8> = (0..70_000).map(|i| (i & 0xFF) as u8).collect();
+        ns.insert("/blobs/big", large_payload.clone());
+
+        let cap = CapToken::mint(NodeId([1u8; 32]), NodeId::ANY, Rights::ALL, 0, 0, "/").unwrap();
+        let session = Arc::new(Mutex::new(Session::new(cap, ns)));
+
+        let server_session = Arc::clone(&session);
+        let server_task = tokio::spawn(async move {
+            let _ = server
+                .serve(move |req, resp| {
+                    let mut s = server_session.lock().unwrap();
+                    s.dispatch(req, resp, 100)
+                })
+                .await;
+        });
+
+        let client = SxpUdpClient::connect(addr, server_pub).await.unwrap();
+
+        // 1. Single-datagram pipelined Walk + Read + Clunk
+        let mut req_buf = [0u8; 256];
+        let mut w = FrameWriter::new(&mut req_buf, 0x1234, 1, 0, 0).unwrap();
+
+        let mut walk_buf = [0u8; 64];
+        let walk_len = WalkReq {
+            new_fid: 7,
+            path: "/telemetry/temp",
+        }
+        .encode(&mut walk_buf)
+        .unwrap();
+
+        let mut read_buf = [0u8; ReadReq::ENCODED_LEN];
+        ReadReq {
+            offset: 0,
+            max_len: 64,
+        }
+        .encode(&mut read_buf)
+        .unwrap();
+
+        w.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+            .unwrap()
+            .push_op(Opcode::Read, 7, Status::Ok, &read_buf)
+            .unwrap()
+            .push_op(Opcode::Clunk, 7, Status::Ok, &[])
+            .unwrap();
+        let req_len = w.finish().unwrap();
+
+        let resp_bytes = client.send_frame(&req_buf[..req_len]).await.unwrap();
+        let resp = FrameView::parse_and_validate(&resp_bytes).unwrap();
+        let ops: Vec<_> = resp.ops().collect();
+        assert_eq!(ops.len(), 3);
+        assert_eq!(Status::from_u16(ops[0].header.status), Status::Ok);
+        assert_eq!(Status::from_u16(ops[1].header.status), Status::Ok);
+        assert_eq!(ops[1].body, b"63.4C");
+        assert_eq!(Status::from_u16(ops[2].header.status), Status::Ok);
+
+        // 2. Large (>64 KiB) fragmented response roundtrip over encrypted UDP
+        let mut req2 = [0u8; 256];
+        let mut w2 = FrameWriter::new(&mut req2, 0x1234, 2, 0, 0).unwrap();
+        let walk2_len = WalkReq {
+            new_fid: 8,
+            path: "/blobs/big",
+        }
+        .encode(&mut walk_buf)
+        .unwrap();
+        ReadReq {
+            offset: 0,
+            max_len: 70_000,
+        }
+        .encode(&mut read_buf)
+        .unwrap();
+        w2.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk2_len])
+            .unwrap()
+            .push_op(Opcode::Read, 8, Status::Ok, &read_buf)
+            .unwrap()
+            .push_op(Opcode::Clunk, 8, Status::Ok, &[])
+            .unwrap();
+        let req2_len = w2.finish().unwrap();
+
+        let resp2_bytes = client.send_frame(&req2[..req2_len]).await.unwrap();
+        let resp2 = FrameView::parse_and_validate(&resp2_bytes).unwrap();
+        let ops2: Vec<_> = resp2.ops().collect();
+        assert_eq!(ops2.len(), 3);
+        assert_eq!(ops2[1].body, large_payload.as_slice());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn multiplexed_client_handles_8_concurrent_in_flight_requests() {
+        let server_kp = Keypair::generate().unwrap();
+        let server_pub = server_kp.public;
+        let server = SxpUdpServer::bind("127.0.0.1:0", server_kp).await.unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let mut ns = MemNamespace::new();
+        for i in 0u64..8 {
+            let path = format!("/concurrent/item-{i}");
+            // Mix small and multi-fragment payloads (>10 KiB for even indices).
+            let payload = if i % 2 == 0 {
+                vec![(0x40 + i) as u8; 12_000]
+            } else {
+                format!("response-payload-for-seq-{i}").into_bytes()
+            };
+            ns.insert(&path, payload);
+        }
+
+        let cap = CapToken::mint(NodeId([1u8; 32]), NodeId::ANY, Rights::ALL, 0, 0, "/").unwrap();
+        let session = Arc::new(Mutex::new(Session::new(cap, ns)));
+
+        let server_session = Arc::clone(&session);
+        let server_task = tokio::spawn(async move {
+            let _ = server
+                .serve(move |req, resp| {
+                    let mut s = server_session.lock().unwrap();
+                    s.dispatch(req, resp, 100)
+                })
+                .await;
+        });
+
+        let client = Arc::new(SxpUdpClient::connect(addr, server_pub).await.unwrap());
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for i in 0u64..8 {
+            let client = Arc::clone(&client);
+            let seq = 100 + i;
+            let fid = 10 + i as u32;
+            let path = format!("/concurrent/item-{i}");
+            let expected = if i % 2 == 0 {
+                vec![(0x40 + i) as u8; 12_000]
+            } else {
+                format!("response-payload-for-seq-{i}").into_bytes()
+            };
+
+            join_set.spawn(async move {
+                let mut req_buf = [0u8; 256];
+                let mut w = FrameWriter::new(&mut req_buf, 0xABCD, seq, 0, 0).unwrap();
+
+                let mut walk_buf = [0u8; 64];
+                let walk_len = WalkReq {
+                    new_fid: fid,
+                    path: &path,
+                }
+                .encode(&mut walk_buf)
+                .unwrap();
+
+                let mut read_buf = [0u8; ReadReq::ENCODED_LEN];
+                ReadReq {
+                    offset: 0,
+                    max_len: 16_384,
+                }
+                .encode(&mut read_buf)
+                .unwrap();
+
+                w.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+                    .unwrap()
+                    .push_op(Opcode::Read, fid, Status::Ok, &read_buf)
+                    .unwrap()
+                    .push_op(Opcode::Clunk, fid, Status::Ok, &[])
+                    .unwrap();
+                let req_len = w.finish().unwrap();
+
+                let resp_bytes = client.send_frame(&req_buf[..req_len]).await.unwrap();
+                let resp = FrameView::parse_and_validate(&resp_bytes).unwrap();
+                assert_eq!(resp.header.seq, seq);
+                let ops: Vec<_> = resp.ops().collect();
+                assert_eq!(ops.len(), 3);
+                assert_eq!(Status::from_u16(ops[0].header.status), Status::Ok);
+                assert_eq!(Status::from_u16(ops[1].header.status), Status::Ok);
+                assert_eq!(ops[1].body, expected.as_slice());
+                assert_eq!(Status::from_u16(ops[2].header.status), Status::Ok);
+                seq
+            });
+        }
+
+        let mut completed_seqs = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            completed_seqs.push(res.unwrap());
+        }
+        completed_seqs.sort_unstable();
+        assert_eq!(completed_seqs, (100u64..108).collect::<Vec<_>>());
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn replay_window_accepts_in_order_out_of_order_and_rejects_replays_and_stale() {
+        let mut win = ReplayWindow::new();
+
+        // Nonce 0 accepted once, rejected on duplicate.
+        assert!(win.would_accept(0));
+        assert!(win.check_and_update(0));
+        assert!(!win.would_accept(0));
+        assert!(!win.check_and_update(0));
+
+        // In-order sequence 1..=5.
+        for n in 1..=5 {
+            assert!(win.check_and_update(n));
+        }
+        assert!(!win.check_and_update(3));
+
+        // Jump ahead to 70, leaving 6..=69 unseen.
+        assert!(win.check_and_update(70));
+        // Window covers [70 - 63, 70] = [7, 70].
+        assert!(win.check_and_update(7)); // exact lower edge of 64-packet window
+        assert!(!win.check_and_update(7)); // duplicate edge rejected
+        assert!(!win.check_and_update(6)); // older than last_seq - 63 rejected
+        assert!(!win.check_and_update(0)); // ancient nonce rejected
+
+        // Out-of-order delivery within window accepted once, rejected on replay.
+        assert!(win.check_and_update(50));
+        assert!(win.check_and_update(69));
+        assert!(win.check_and_update(8));
+        assert!(!win.check_and_update(50));
+        assert!(!win.check_and_update(69));
+
+        // Large forward jump >= 64 resets window cleanly.
+        assert!(win.check_and_update(500));
+        assert!(!win.check_and_update(436)); // 500 - 64 -> too old
+        assert!(win.check_and_update(437)); // 500 - 63 -> accepted
+        assert!(!win.check_and_update(500)); // duplicate rejected
+    }
+
+    #[test]
+    fn rtt_estimator_converges_and_clamps_rto() {
+        // 1. Sub-millisecond LAN samples clamp RTO to 40ms floor.
+        let mut lan = RttEstimator::new();
+        for _ in 0..20 {
+            lan.update(Duration::from_micros(300));
+        }
+        assert!((lan.srtt_ms() - 0.3).abs() < 0.05, "srtt_ms={}", lan.srtt_ms());
+        assert_eq!(lan.rto(), Duration::from_millis(40));
+
+        // 2. Steady 120ms WAN link converges SRTT -> ~120ms and RTO -> ~120ms..180ms.
+        let mut wan = RttEstimator::new();
+        wan.update(Duration::from_millis(200));
+        for _ in 0..40 {
+            wan.update(Duration::from_millis(120));
+        }
+        assert!(
+            (wan.srtt_ms() - 120.0).abs() < 2.0,
+            "wan srtt_ms={}",
+            wan.srtt_ms()
+        );
+        let wan_rto = wan.rto();
+        assert!(
+            wan_rto >= Duration::from_millis(120) && wan_rto <= Duration::from_millis(200),
+            "wan rto={wan_rto:?}"
+        );
+
+        // 3. Extreme high-latency link clamps RTO to 2000ms ceiling.
+        let mut sat = RttEstimator::new();
+        sat.update(Duration::from_millis(900));
+        sat.update(Duration::from_millis(1800));
+        assert_eq!(sat.rto(), Duration::from_millis(2000));
+    }
+
+    #[tokio::test]
+    async fn server_rejects_replayed_udp_datagram_via_replay_window() {
+        use std::sync::atomic::AtomicUsize;
+
+        let server_kp = Keypair::generate().unwrap();
+        let server_pub = server_kp.public;
+        let server = SxpUdpServer::bind("127.0.0.1:0", server_kp).await.unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let dispatch_count = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&dispatch_count);
+        let server_task = tokio::spawn(async move {
+            let _ = server
+                .serve(move |req, resp| {
+                    server_hits.fetch_add(1, Ordering::SeqCst);
+                    let len = req.len().min(resp.len());
+                    resp[..len].copy_from_slice(&req[..len]);
+                    Ok(len)
+                })
+                .await;
+        });
+
+        // Manually perform Noise_IK handshake so we can capture and replay an exact raw packet.
+        let client_kp = Keypair::generate().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(addr).await.unwrap();
+
+        let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
+        let mut initiator = builder
+            .local_private_key(&client_kp.private)
+            .remote_public_key(&server_pub)
+            .build_initiator()
+            .unwrap();
+        let mut hs_init = [0u8; 256];
+        hs_init[0] = TAG_HANDSHAKE_INIT;
+        let m1_len = initiator.write_message(&[], &mut hs_init[1..]).unwrap();
+        sock.send(&hs_init[..1 + m1_len]).await.unwrap();
+
+        let mut hs_resp = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut hs_resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hs_resp[0], TAG_HANDSHAKE_RESP);
+        let mut tmp = [0u8; 64];
+        initiator.read_message(&hs_resp[1..n], &mut tmp).unwrap();
+        let transport = initiator.into_stateless_transport_mode().unwrap();
+
+        // Build a single encrypted TAG_DATA packet with nonce = 0.
+        let mut frame_buf = [0u8; 64];
+        let mut w = FrameWriter::new(&mut frame_buf, 1, 1, 0, 0).unwrap();
+        w.push_op(Opcode::Clunk, 0, Status::Ok, &[]).unwrap();
+        let frame_len = w.finish().unwrap();
+
+        let mut pkt = vec![0u8; DATA_HEADER_LEN + frame_len + NOISE_TAG_LEN];
+        let ct_len = transport
+            .write_message(0, &frame_buf[..frame_len], &mut pkt[DATA_HEADER_LEN..])
+            .unwrap();
+        pkt[0] = TAG_DATA;
+        pkt[1..5].copy_from_slice(&1u32.to_le_bytes());
+        pkt[5..7].copy_from_slice(&0u16.to_le_bytes());
+        pkt[7..9].copy_from_slice(&1u16.to_le_bytes());
+        pkt[9..17].copy_from_slice(&0u64.to_le_bytes());
+        let wire_pkt = &pkt[..DATA_HEADER_LEN + ct_len];
+
+        // First transmission succeeds and triggers handler once.
+        sock.send(wire_pkt).await.unwrap();
+        let mut resp_buf = [0u8; 256];
+        let _ = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut resp_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        // Replay the EXACT same captured datagram 3 times -> must be silently dropped!
+        for _ in 0..3 {
+            sock.send(wire_pkt).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            dispatch_count.load(Ordering::SeqCst),
+            1,
+            "replayed Noise_IK UDP datagrams must never reach the handler"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn server_push_delivers_stream_push_over_noise_ik_udp_zero_polling() {
+        let server_kp = Keypair::generate().unwrap();
+        let server_pub = server_kp.public;
+        let server = SxpUdpServer::bind("127.0.0.1:0", server_kp).await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let push_handle = server.push_handle();
+
+        let mut ns = MemNamespace::new();
+        ns.insert("/status", b"online".to_vec());
+        let cap = CapToken::mint(NodeId([1u8; 32]), NodeId::ANY, Rights::ALL, 0, 0, "/").unwrap();
+        let session = Arc::new(Mutex::new(Session::new(cap, ns)));
+
+        let server_session = Arc::clone(&session);
+        let server_task = tokio::spawn(async move {
+            let _ = server
+                .serve(move |req, resp| {
+                    let mut s = server_session.lock().unwrap();
+                    s.dispatch(req, resp, 100)
+                })
+                .await;
+        });
+
+        let client = SxpUdpClient::connect(addr, server_pub).await.unwrap();
+        assert!(client.srtt_ms() >= 0.0 && client.srtt_ms() < 500.0);
+
+        // Subscribe two independent watchers before the server pushes.
+        let mut sub1 = client.subscribe_pushes();
+        let mut sub2 = client.subscribe_pushes();
+
+        // Wait briefly for server to register peer after handshake (already registered before TAG_HANDSHAKE_RESP).
+        let peers = push_handle.connected_peers();
+        assert_eq!(peers.len(), 1);
+        let peer_addr = peers[0];
+
+        // Construct an unsolicited FLAG_STREAM_PUSH frame carrying Opcode::StreamData.
+        let push_payload = b"gpu0:temp=58.2C;util=91%";
+        let mut push_buf = [0u8; 256];
+        let mut pw = FrameWriter::new(
+            &mut push_buf,
+            0xCAFE,
+            42,
+            0,
+            sxp_wire::flags::STREAM_PUSH,
+        )
+        .unwrap();
+        pw.push_op(Opcode::StreamData, 9, Status::Ok, push_payload)
+            .unwrap();
+        let push_len = pw.finish().unwrap();
+
+        push_handle
+            .push_to(peer_addr, &push_buf[..push_len])
+            .await
+            .unwrap();
+
+        // Both subscribers receive the decrypted push frame immediately over UDP.
+        let got1 = tokio::time::timeout(Duration::from_secs(2), sub1.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let got2 = tokio::time::timeout(Duration::from_secs(2), sub2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got1, got2);
+
+        let view = FrameView::parse_and_validate(&got1).unwrap();
+        assert_ne!(view.header.flags & sxp_wire::flags::STREAM_PUSH, 0);
+        let op = view.ops().next().unwrap();
+        assert_eq!(op.header.opcode_enum().unwrap(), Opcode::StreamData);
+        assert_eq!(op.header.fid, 9);
+        assert_eq!(op.body, push_payload);
+
+        // Verify normal RPC send_frame still works cleanly after server pushes.
+        let mut req_buf = [0u8; 128];
+        let mut w = FrameWriter::new(&mut req_buf, 0xCAFE, 42, 0, 0).unwrap();
+        let mut walk_buf = [0u8; 32];
+        let walk_len = WalkReq {
+            new_fid: 1,
+            path: "/status",
+        }
+        .encode(&mut walk_buf)
+        .unwrap();
+        let mut read_buf = [0u8; ReadReq::ENCODED_LEN];
+        ReadReq {
+            offset: 0,
+            max_len: 32,
+        }
+        .encode(&mut read_buf)
+        .unwrap();
+        w.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+            .unwrap()
+            .push_op(Opcode::Read, 1, Status::Ok, &read_buf)
+            .unwrap()
+            .push_op(Opcode::Clunk, 1, Status::Ok, &[])
+            .unwrap();
+        let req_len = w.finish().unwrap();
+
+        let resp_bytes = client.send_frame(&req_buf[..req_len]).await.unwrap();
+        let resp = FrameView::parse_and_validate(&resp_bytes).unwrap();
+        let ops: Vec<_> = resp.ops().collect();
+        assert_eq!(ops[1].body, b"online");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_parallel_downloads_512kib_8_chunks_across_two_peers_window_4() {
+        use sxp_blob::{verify_blob, MemBlobStore};
+        use sxp_ns::BlobProvider;
+
+        struct StoreProvider(Arc<MemBlobStore>);
+        impl BlobProvider for StoreProvider {
+            fn get_chunk(&self, digest: &[u8; 32], chunk_index: u32) -> Option<(u32, Vec<u8>)> {
+                let c = self.0.get_chunk(digest, chunk_index).ok()?;
+                Some((c.total_chunks, c.data))
+            }
+        }
+
+        // 512 KiB = exactly 8 chunks of 64 KiB.
+        let payload: Vec<u8> = (0usize..(512 * 1024))
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xff) as u8)
+            .collect();
+        let mut store = MemBlobStore::new();
+        let meta = store.put(&payload);
+        assert_eq!(meta.chunk_count, 8);
+        let shared_store = Arc::new(store);
+
+        let mut servers = Vec::new();
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let kp = Keypair::generate().unwrap();
+            let pubkey = kp.public;
+            let server = SxpUdpServer::bind("127.0.0.1:0", kp).await.unwrap();
+            let addr = server.local_addr().unwrap();
+
+            let cap =
+                CapToken::mint(NodeId([1u8; 32]), NodeId::ANY, Rights::ALL, 0, 0, "/").unwrap();
+            let session = Arc::new(Mutex::new(
+                Session::new(cap, MemNamespace::new())
+                    .with_blob_provider(Box::new(StoreProvider(Arc::clone(&shared_store)))),
+            ));
+
+            let handle = tokio::spawn(async move {
+                let _ = server
+                    .serve(move |req, resp| {
+                        let mut s = session.lock().unwrap();
+                        s.dispatch(req, resp, 100)
+                    })
+                    .await;
+            });
+            servers.push(handle);
+
+            let client = Arc::new(SxpUdpClient::connect(addr, pubkey).await.unwrap());
+            clients.push(client);
+        }
+
+        let downloaded = fetch_blob_parallel(&clients, meta.root_hash, 4)
+            .await
+            .unwrap();
+        assert_eq!(downloaded.len(), 512 * 1024);
+        assert_eq!(downloaded, payload);
+        assert!(verify_blob(&meta.root_hash, &downloaded));
+
+        for h in servers {
+            h.abort();
+        }
+    }
+
+    #[test]
+    fn congestion_controller_slow_start_aimd_loss_and_clamping() {
+        let mut cc = CongestionController::default();
+        assert_eq!(cc.window(), 2);
+        assert_eq!(cc.ssthresh(), 32.0);
+
+        // Slow start: cwnd < ssthresh -> +1.0 per ACK.
+        for expected in 3..=16 {
+            cc.on_ack();
+            assert_eq!(cc.window(), expected);
+        }
+
+        // Multiplicative decrease on loss: ssthresh = max(16/2, 2) = 8, cwnd = 8.
+        cc.on_loss();
+        assert_eq!(cc.ssthresh(), 8.0);
+        assert_eq!(cc.window(), 8);
+
+        // Congestion avoidance (AIMD): cwnd >= ssthresh -> +1/cwnd per ACK.
+        let before = cc.cwnd();
+        cc.on_ack();
+        assert!((cc.cwnd() - (before + 1.0 / 8.0)).abs() < 1e-9);
+        assert_eq!(cc.window(), 8);
+        // 8 more ACKs advance window from 8 -> 9 (additive ~1 per RTT).
+        for _ in 0..8 {
+            cc.on_ack();
+        }
+        assert_eq!(cc.window(), 9);
+
+        // Clamping at max_cwnd = 32 even under many ACKs.
+        for _ in 0..2000 {
+            cc.on_ack();
+        }
+        assert_eq!(cc.window(), 32);
+        assert_eq!(cc.cwnd(), 32.0);
+
+        // Repeated losses clamp at min_cwnd = 2 and never drop below 2.
+        for _ in 0..10 {
+            cc.on_loss();
+        }
+        assert_eq!(cc.window(), 2);
+        assert_eq!(cc.ssthresh(), 2.0);
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_resumable_fetches_only_4_missing_chunks_of_512kib_blob() {
+        use sxp_blob::{verify_blob, MemBlobStore};
+        use sxp_ns::BlobProvider;
+
+        struct TrackingProvider {
+            store: Arc<MemBlobStore>,
+            requested: Arc<Mutex<Vec<u32>>>,
+        }
+        impl BlobProvider for TrackingProvider {
+            fn get_chunk(&self, digest: &[u8; 32], chunk_index: u32) -> Option<(u32, Vec<u8>)> {
+                self.requested.lock().unwrap().push(chunk_index);
+                let c = self.store.get_chunk(digest, chunk_index).ok()?;
+                Some((c.total_chunks, c.data))
+            }
+        }
+
+        // 512 KiB = exactly 8 chunks of 64 KiB.
+        let payload: Vec<u8> = (0usize..(512 * 1024))
+            .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) & 0xff) as u8)
+            .collect();
+        let mut store = MemBlobStore::new();
+        let meta = store.put(&payload);
+        assert_eq!(meta.chunk_count, 8);
+
+        // Pre-seed 4 chunks (0, 1, 2, 3) as already downloaded locally.
+        let existing_chunks: Vec<(u32, Vec<u8>)> = (0u32..4)
+            .map(|idx| (idx, store.get_chunk(&meta.root_hash, idx).unwrap().data))
+            .collect();
+
+        let shared_store = Arc::new(store);
+        let requested_chunks: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let mut servers = Vec::new();
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let kp = Keypair::generate().unwrap();
+            let pubkey = kp.public;
+            let server = SxpUdpServer::bind("127.0.0.1:0", kp).await.unwrap();
+            let addr = server.local_addr().unwrap();
+
+            let cap =
+                CapToken::mint(NodeId([1u8; 32]), NodeId::ANY, Rights::ALL, 0, 0, "/").unwrap();
+            let provider = TrackingProvider {
+                store: Arc::clone(&shared_store),
+                requested: Arc::clone(&requested_chunks),
+            };
+            let session = Arc::new(Mutex::new(
+                Session::new(cap, MemNamespace::new()).with_blob_provider(Box::new(provider)),
+            ));
+
+            let handle = tokio::spawn(async move {
+                let _ = server
+                    .serve(move |req, resp| {
+                        let mut s = session.lock().unwrap();
+                        s.dispatch(req, resp, 100)
+                    })
+                    .await;
+            });
+            servers.push(handle);
+
+            let client = Arc::new(SxpUdpClient::connect(addr, pubkey).await.unwrap());
+            clients.push(client);
+        }
+
+        let downloaded = fetch_blob_resumable(&clients, meta.root_hash, 4, existing_chunks)
+            .await
+            .unwrap();
+        assert_eq!(downloaded.len(), 512 * 1024);
+        assert_eq!(downloaded, payload);
+        assert!(verify_blob(&meta.root_hash, &downloaded));
+
+        // Verify ONLY the 4 missing chunks (4, 5, 6, 7) were fetched over UDP!
+        let mut fetched = requested_chunks.lock().unwrap().clone();
+        fetched.sort_unstable();
+        assert_eq!(fetched, vec![4, 5, 6, 7]);
+
+        for h in servers {
+            h.abort();
+        }
+    }
+}
