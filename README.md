@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="./assets/x9-logo.jpg" alt="X9 Protocol Logo" width="760" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/x9-logo.jpg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/x9-logo-daylight.jpg" />
+    <img src="./assets/x9-logo.jpg" alt="X9 Protocol Logo" width="760" />
+  </picture>
 </p>
 
 # X9 Protocol
