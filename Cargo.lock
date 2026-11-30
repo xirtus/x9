@@ -602,6 +602,7 @@ dependencies = [
  "sxp-ns",
  "sxp-transport",
  "sxp-ui",
+ "sxp-wasm",
  "sxp-wire",
  "tokio",
  "tokio-tungstenite",
@@ -993,12 +994,15 @@ dependencies = [
 name = "sxp-cli"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "clap",
  "ed25519-dalek",
  "rand",
  "sxp-blob",
  "sxp-cap",
+ "sxp-ns",
  "sxp-transport",
+ "sxp-ui",
  "sxp-wire",
  "tokio",
  "x9-sdk",
@@ -1336,6 +1340,7 @@ dependencies = [
  "rand",
  "sxp-blob",
  "sxp-cap",
+ "sxp-crdt",
  "sxp-ns",
  "sxp-transport",
  "sxp-ui",

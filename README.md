@@ -82,6 +82,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Run the full runnable example with `cargo run -p x9-sdk --example hello_x9`.
 
+For multiplayer conflict-free state synchronization, mount a live CRDT map with `.crdt_map("/state/shared")` and run the 2-node encrypted convergence demo:
+```bash
+cargo run -p x9-sdk --example collab_board
+```
+
 ---
 
 ## Hybrid URI Addressing
@@ -170,9 +175,19 @@ cargo run --bin x9 -- ls 127.0.0.1:7978 "$PUBKEY"
 cargo run --bin x9 -- stat 127.0.0.1:7978 "$PUBKEY" /ui/index
 cargo run --bin x9 -- watch 127.0.0.1:7978 "$PUBKEY" /telemetry/summary
 
-# Content-addressed BLAKE3 swarm blobs (upload & resumable download)
+# Serve any local folder read-only over encrypted UDP+Noise_IK (auto-generates /ui/index SXUI)
+cargo run --bin x9 -- serve ./my-folder --udp-bind 0.0.0.0:7978 --http-bridge 127.0.0.1:7980
+
+# Content-addressed BLAKE3 swarm blobs (single file push, recursive folder sync, resumable download)
 cargo run --bin x9 -- push 127.0.0.1:7978 "$PUBKEY" ./README.md
+cargo run --bin x9 -- sync ./my-folder 127.0.0.1:7978 "$PUBKEY"
 cargo run --bin x9 -- get 127.0.0.1:7978 "$PUBKEY" hash://blake3:<digest> --out ./out.md --resume
+
+# Server-side fuel-metered WASM edge compute (/actions/wasm -> /actions/wasm/out)
+# 1. Push a .wasm module exporting run(i32)->i32 (or main) via `x9 push` to get hash://blake3:<digest>
+# 2. Trigger execution in `x9 shell`:
+#    write /actions/wasm hash://blake3:<digest> 20
+#    cat /actions/wasm/out   # -> ok | hash=<short> | result=41 | fuel_used=<n>
 
 # Cryptographically verified peer gossip table & Ed25519 STUN NAT discovery
 cargo run --bin x9 -- gossip 127.0.0.1:7978 "$PUBKEY"

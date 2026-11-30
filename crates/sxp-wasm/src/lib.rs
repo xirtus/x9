@@ -18,6 +18,18 @@ use wasmi::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store};
 /// Default CPU fuel budget per [`WasmSandbox::run_render`] invocation.
 pub const DEFAULT_FUEL_LIMIT: u64 = 1_000_000;
 
+/// Default CPU fuel budget for server-side edge compute invocations (`/actions/wasm`).
+pub const DEFAULT_EDGE_FUEL_LIMIT: u64 = 100_000;
+
+/// Result of executing a fuel-metered edge compute Wasm module via [`run_edge_wasm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasmEdgeResult {
+    /// Return value produced by the guest entrypoint (`run` or `main`).
+    pub result: i32,
+    /// CPU fuel units consumed during instantiation and execution.
+    pub fuel_used: u64,
+}
+
 /// Host error: invalid guest linear memory pointer, length, or missing `"memory"` export.
 pub const ERR_INVALID_MEMORY: i32 = -1;
 /// Host error: path argument was not valid UTF-8.
@@ -210,7 +222,70 @@ impl<N: Namespace + 'static> WasmSandbox<N> {
     }
 }
 
-fn map_exec_error<N: Namespace>(err: wasmi::Error, store: &Store<HostState<N>>) -> WasmError {
+/// Verify (optionally via `hash://blake3:<64-hex>`), instantiate, and execute a pure
+/// fuel-metered edge compute Wasm module inside `wasmi` with zero host imports.
+///
+/// Looks for exported entrypoints in order:
+/// 1. `run(i32) -> i32` (called with `arg`)
+/// 2. `main(i32) -> i32` (called with `arg`)
+/// 3. `run() -> i32`
+/// 4. `main() -> i32`
+pub fn run_edge_wasm(
+    wasm_bytes: &[u8],
+    expected_hash_uri: Option<&str>,
+    arg: i32,
+    fuel_limit: u64,
+) -> Result<WasmEdgeResult, WasmError> {
+    if let Some(uri) = expected_hash_uri {
+        let expected_digest = parse_hash_uri(uri).ok_or(WasmError::InvalidHashUri)?;
+        if !verify_blob(&expected_digest, wasm_bytes) {
+            return Err(WasmError::HashMismatch);
+        }
+    }
+
+    let mut config = Config::default();
+    config.consume_fuel(true);
+    let engine = Engine::new(&config);
+
+    let module =
+        Module::new(&engine, wasm_bytes).map_err(|e| WasmError::Compile(e.to_string()))?;
+
+    let mut store = Store::new(&engine, ());
+    store
+        .set_fuel(fuel_limit)
+        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
+
+    let linker = Linker::<()>::new(&engine);
+    let pre = linker
+        .instantiate(&mut store, &module)
+        .map_err(|e| WasmError::Instantiate(e.to_string()))?;
+    let instance = pre
+        .start(&mut store)
+        .map_err(|e| map_exec_error(e, &store))?;
+
+    let result = if let Ok(f) = instance.get_typed_func::<i32, i32>(&store, "run") {
+        f.call(&mut store, arg)
+            .map_err(|e| map_exec_error(e, &store))?
+    } else if let Ok(f) = instance.get_typed_func::<i32, i32>(&store, "main") {
+        f.call(&mut store, arg)
+            .map_err(|e| map_exec_error(e, &store))?
+    } else if let Ok(f) = instance.get_typed_func::<(), i32>(&store, "run") {
+        f.call(&mut store, ())
+            .map_err(|e| map_exec_error(e, &store))?
+    } else if let Ok(f) = instance.get_typed_func::<(), i32>(&store, "main") {
+        f.call(&mut store, ())
+            .map_err(|e| map_exec_error(e, &store))?
+    } else {
+        return Err(WasmError::MissingExport("run|main"));
+    };
+
+    let remaining = store.get_fuel().unwrap_or(0);
+    let fuel_used = fuel_limit.saturating_sub(remaining);
+
+    Ok(WasmEdgeResult { result, fuel_used })
+}
+
+fn map_exec_error<T>(err: wasmi::Error, store: &Store<T>) -> WasmError {
     if let Some(trap_code) = err.as_trap_code() {
         if trap_code == wasmi::core::TrapCode::OutOfFuel {
             return WasmError::FuelExhausted;

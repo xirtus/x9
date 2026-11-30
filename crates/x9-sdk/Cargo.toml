@@ -12,6 +12,7 @@ sxp-cap.workspace = true
 sxp-ui.workspace = true
 sxp-ns.workspace = true
 sxp-blob.workspace = true
+sxp-crdt = { path = "../sxp-crdt" }
 sxp-transport.workspace = true
 ed25519-dalek.workspace = true
 blake3.workspace = true

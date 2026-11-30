@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,6 +42,7 @@ use sxp_wire::{
 // Re-export core X9 / SXP types so application authors only need `use x9_sdk::*;`.
 pub use sxp_blob::{parse_hash_uri, verify_blob};
 pub use sxp_cap::{Blake3Hash, CapError, CapToken, NodeId, Rights, SxpUri};
+pub use sxp_crdt::LwwMap;
 pub use sxp_transport::{encode_hex, parse_pubkey_hex, Keypair, SxpUdpClient, SxpUdpServer};
 pub use sxp_ui::{style, UiBuilder, UiKind, UiTreeView, NO_NODE};
 pub use sxp_wire::{FrameView, FrameWriter, Opcode, Status};
@@ -78,6 +80,13 @@ fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_unix_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
         .unwrap_or(0)
 }
 
@@ -282,6 +291,99 @@ impl X9App {
         self
     }
 
+    /// Mount a live multiplayer CRDT [`LwwMap`] at `path` (e.g. `"/state/shared"`).
+    ///
+    /// - `Read(path)` returns the compact binary [`LwwMap::encode_binary`] wire snapshot.
+    /// - `Write(path, bytes)` merges binary [`LwwMap`] deltas automatically, or falls back
+    ///   to UTF-8 `"key=value"` line writes for effortless CLI/browser ergonomics.
+    /// - `Read("<path>/summary")` returns sorted human-readable `key=value` lines.
+    /// - `Read("<path>/digest")` returns `"blake3:<64-hex>"` for O(1) sync equality checks.
+    pub fn crdt_map(mut self, path: &str) -> Self {
+        let base = normalize_path(path);
+        let summary_path = normalize_path(&format!("{base}/summary"));
+        let digest_path = normalize_path(&format!("{base}/digest"));
+
+        let map = Arc::new(Mutex::new(LwwMap::new()));
+        let clock = Arc::new(AtomicU64::new(0));
+        let actor_id = {
+            let id = rand::thread_rng().next_u64();
+            if id == 0 { 1 } else { id }
+        };
+
+        let map_read = Arc::clone(&map);
+        self.namespace.read_routes.insert(
+            base.clone(),
+            Arc::new(move || {
+                let guard = map_read.lock().unwrap_or_else(|e| e.into_inner());
+                guard.encode_binary()
+            }),
+        );
+
+        let map_summary = Arc::clone(&map);
+        self.namespace.read_routes.insert(
+            summary_path,
+            Arc::new(move || {
+                let guard = map_summary.lock().unwrap_or_else(|e| e.into_inner());
+                guard.format_summary().into_bytes()
+            }),
+        );
+
+        let map_digest = Arc::clone(&map);
+        self.namespace.read_routes.insert(
+            digest_path,
+            Arc::new(move || {
+                let guard = map_digest.lock().unwrap_or_else(|e| e.into_inner());
+                format!("blake3:{}", encode_hex(&guard.state_digest())).into_bytes()
+            }),
+        );
+
+        let map_write = Arc::clone(&map);
+        self.namespace.action_routes.insert(
+            base,
+            Arc::new(move |input| {
+                let updated = if let Some(delta) = LwwMap::decode_binary(input) {
+                    let remote_max = delta.max_timestamp();
+                    let _ = clock.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
+                        Some(prev.max(remote_max))
+                    });
+                    let mut guard = map_write.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.merge(&delta)
+                } else if let Ok(text) = std::str::from_utf8(input) {
+                    let mut guard = map_write.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut count = 0usize;
+                    for line in text.lines() {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Some((k, v)) = line.split_once('=') {
+                            let key = k.trim();
+                            if key.is_empty() {
+                                continue;
+                            }
+                            let wall = now_unix_nanos();
+                            let ts = clock
+                                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
+                                    Some(wall.max(prev.saturating_add(1)))
+                                })
+                                .map(|prev| wall.max(prev.saturating_add(1)))
+                                .unwrap_or(wall);
+                            if guard.set(key, v.as_bytes(), ts, actor_id) {
+                                count += 1;
+                            }
+                        }
+                    }
+                    count
+                } else {
+                    0
+                };
+                format!("merged={updated}").into_bytes()
+            }),
+        );
+
+        self
+    }
+
     /// Store immutable `bytes` in the node's BLAKE3 [`MemBlobStore`] and return
     /// `(self, "hash://blake3:<64-hex>")` ready to embed in `SXUI` bindings.
     pub fn blob(mut self, bytes: &[u8]) -> (Self, String) {
@@ -440,7 +542,6 @@ impl X9NodeHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use sxp_wire::payload::{HashChunkResp, HashFetchReq, ReadReq, WalkReq};
 
     fn maybe_decompress(frame: &[u8]) -> Vec<u8> {
@@ -691,5 +792,240 @@ mod tests {
         assert!(verify_blob(&digest, chunk.data));
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn crdt_map_kv_and_binary_delta_sync_converges_blake3_digest() {
+        let node_a = X9App::new("board-alpha")
+            .crdt_map("/state/shared")
+            .build_server();
+        let node_b = X9App::new("board-beta")
+            .crdt_map("/state/shared")
+            .build_server();
+
+        let pub_a = node_a.noise_pubkey();
+        let pub_b = node_b.noise_pubkey();
+        let (addr_a, task_a) = node_a.spawn_udp("127.0.0.1:0").await.unwrap();
+        let (addr_b, task_b) = node_b.spawn_udp("127.0.0.1:0").await.unwrap();
+
+        let client_a = SxpUdpClient::connect(addr_a, pub_a).await.unwrap();
+        let client_b = SxpUdpClient::connect(addr_b, pub_b).await.unwrap();
+
+        // 1. Ergonomic UTF-8 "key=value" writes to both nodes
+        let resp = maybe_decompress(
+            &client_a
+                .send_frame(&build_walk_write_frame(
+                    1,
+                    10,
+                    "/state/shared",
+                    b"status=online\nalpha=ready",
+                ))
+                .await
+                .unwrap(),
+        );
+        let ops: Vec<_> = FrameView::parse_and_validate(&resp).unwrap().ops().collect();
+        assert_eq!(Status::from_u16(ops[1].header.status), Status::Ok);
+
+        let resp = maybe_decompress(
+            &client_b
+                .send_frame(&build_walk_write_frame(
+                    1,
+                    10,
+                    "/state/shared",
+                    b"beta=ready",
+                ))
+                .await
+                .unwrap(),
+        );
+        let ops: Vec<_> = FrameView::parse_and_validate(&resp).unwrap().ops().collect();
+        assert_eq!(Status::from_u16(ops[1].header.status), Status::Ok);
+
+        // 2. Concurrent conflicting binary delta writes with identical timestamp (deterministic actor_id tie-break)
+        let mut delta_a = LwwMap::new();
+        delta_a.set("topic", b"Alpha Proposal", 500, 10);
+        client_a
+            .send_frame(&build_walk_write_frame(
+                2,
+                11,
+                "/state/shared",
+                &delta_a.encode_binary(),
+            ))
+            .await
+            .unwrap();
+
+        let mut delta_b = LwwMap::new();
+        delta_b.set("topic", b"Beta Proposal", 500, 20); // actor_id 20 > 10 wins
+        client_b
+            .send_frame(&build_walk_write_frame(
+                2,
+                11,
+                "/state/shared",
+                &delta_b.encode_binary(),
+            ))
+            .await
+            .unwrap();
+
+        // Digests must differ before sync
+        let digest_a_pre = {
+            let r = maybe_decompress(
+                &client_a
+                    .send_frame(&build_walk_read_frame(3, 12, "/state/shared/digest"))
+                    .await
+                    .unwrap(),
+            );
+            FrameView::parse_and_validate(&r)
+                .unwrap()
+                .ops()
+                .nth(1)
+                .unwrap()
+                .body
+                .to_vec()
+        };
+        let digest_b_pre = {
+            let r = maybe_decompress(
+                &client_b
+                    .send_frame(&build_walk_read_frame(3, 12, "/state/shared/digest"))
+                    .await
+                    .unwrap(),
+            );
+            FrameView::parse_and_validate(&r)
+                .unwrap()
+                .ops()
+                .nth(1)
+                .unwrap()
+                .body
+                .to_vec()
+        };
+        assert!(std::str::from_utf8(&digest_a_pre)
+            .unwrap()
+            .starts_with("blake3:"));
+        assert_ne!(digest_a_pre, digest_b_pre);
+
+        // 3. Exchange compact binary LwwMap snapshots over encrypted UDP+Noise_IK
+        let snap_a = {
+            let r = maybe_decompress(
+                &client_a
+                    .send_frame(&build_walk_read_frame(4, 13, "/state/shared"))
+                    .await
+                    .unwrap(),
+            );
+            FrameView::parse_and_validate(&r)
+                .unwrap()
+                .ops()
+                .nth(1)
+                .unwrap()
+                .body
+                .to_vec()
+        };
+        let snap_b = {
+            let r = maybe_decompress(
+                &client_b
+                    .send_frame(&build_walk_read_frame(4, 13, "/state/shared"))
+                    .await
+                    .unwrap(),
+            );
+            FrameView::parse_and_validate(&r)
+                .unwrap()
+                .ops()
+                .nth(1)
+                .unwrap()
+                .body
+                .to_vec()
+        };
+        assert!(LwwMap::decode_binary(&snap_a).is_some());
+        assert!(LwwMap::decode_binary(&snap_b).is_some());
+
+        client_a
+            .send_frame(&build_walk_write_frame(5, 14, "/state/shared", &snap_b))
+            .await
+            .unwrap();
+        client_b
+            .send_frame(&build_walk_write_frame(5, 14, "/state/shared", &snap_a))
+            .await
+            .unwrap();
+
+        // 4. Both nodes must converge to the exact same BLAKE3 digest & summary
+        let digest_a = {
+            let r = maybe_decompress(
+                &client_a
+                    .send_frame(&build_walk_read_frame(6, 15, "/state/shared/digest"))
+                    .await
+                    .unwrap(),
+            );
+            String::from_utf8(
+                FrameView::parse_and_validate(&r)
+                    .unwrap()
+                    .ops()
+                    .nth(1)
+                    .unwrap()
+                    .body
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let digest_b = {
+            let r = maybe_decompress(
+                &client_b
+                    .send_frame(&build_walk_read_frame(6, 15, "/state/shared/digest"))
+                    .await
+                    .unwrap(),
+            );
+            String::from_utf8(
+                FrameView::parse_and_validate(&r)
+                    .unwrap()
+                    .ops()
+                    .nth(1)
+                    .unwrap()
+                    .body
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        assert_eq!(digest_a, digest_b);
+
+        let summary_a = {
+            let r = maybe_decompress(
+                &client_a
+                    .send_frame(&build_walk_read_frame(7, 16, "/state/shared/summary"))
+                    .await
+                    .unwrap(),
+            );
+            String::from_utf8(
+                FrameView::parse_and_validate(&r)
+                    .unwrap()
+                    .ops()
+                    .nth(1)
+                    .unwrap()
+                    .body
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let summary_b = {
+            let r = maybe_decompress(
+                &client_b
+                    .send_frame(&build_walk_read_frame(7, 16, "/state/shared/summary"))
+                    .await
+                    .unwrap(),
+            );
+            String::from_utf8(
+                FrameView::parse_and_validate(&r)
+                    .unwrap()
+                    .ops()
+                    .nth(1)
+                    .unwrap()
+                    .body
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        assert_eq!(summary_a, summary_b);
+        assert_eq!(
+            summary_a,
+            "alpha=ready\nbeta=ready\nstatus=online\ntopic=Beta Proposal"
+        );
+
+        task_a.abort();
+        task_b.abort();
     }
 }

@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,7 +17,9 @@ use clap::Parser;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
-use sxp_blob::{format_hash_uri, verify_blob, BlobAssembler, Chunk, DiskBlobStore};
+use sxp_blob::{
+    format_hash_uri, parse_hash_uri, verify_blob, BlobAssembler, Chunk, DiskBlobStore,
+};
 use sxp_cap::{CapToken, NodeId, Rights};
 use sxp_crdt::{CrdtDelta, CursorPresence, PresenceState, TextCrdt};
 use sxp_drive::{format_cap_uri, mint_share_cap, DriveMount};
@@ -29,9 +31,11 @@ use sxp_transport::discovery::{spawn_discovery, PeerBeacon, DEFAULT_MAX_SKEW_SEC
 use sxp_transport::gossip::{decode_and_verify_peer_table, encode_peer_table, PeerEntry};
 use sxp_transport::{encode_hex, parse_pubkey_hex, Keypair, PushHandle, SxpUdpClient, SxpUdpServer};
 use sxp_ui::{style, UiBuilder, UiKind, NO_NODE};
+use sxp_wasm::{run_edge_wasm, WasmError, DEFAULT_EDGE_FUEL_LIMIT};
 use sxp_wire::payload::{ReadReq, WalkReq};
 use sxp_wire::{
-    flags, FrameView, FrameWriter, MimeType, NodeStat, Opcode, Status, WireError, FRAME_HEADER_LEN,
+    flags, node_mode, FrameView, FrameWriter, MimeType, NodeStat, Opcode, Status, WireError,
+    FRAME_HEADER_LEN,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -564,6 +568,10 @@ struct Cli {
     /// Optional Ollama HTTP API base URL for /actions/infer (defaults to http://127.0.0.1:11434 when reachable)
     #[arg(long, value_name = "URL")]
     ollama_url: Option<String>,
+
+    /// Serve a local directory read-only under /site (with auto-generated SXUI /site/ui/index)
+    #[arg(long, value_name = "PATH")]
+    serve_dir: Option<PathBuf>,
 }
 
 /// Parsed `--mount <name>=<addr>:<pubkey_hex>` remote peer specification.
@@ -820,6 +828,8 @@ impl NodeState {
         mem.insert("/actions/benchmark", b"ready".to_vec());
         mem.insert("/actions/infer", b"".to_vec());
         mem.insert("/actions/infer/out", b"ready".to_vec());
+        mem.insert("/actions/wasm", b"".to_vec());
+        mem.insert("/actions/wasm/out", b"ready".to_vec());
         mem.insert("/blobs/list", blobs_list.into_bytes());
         mem.insert("/blobs/have", blobs_have.into_bytes());
         mem.insert("/blobs/put", b"ready".to_vec());
@@ -1054,6 +1064,68 @@ impl Namespace for SharedNamespace {
                     format!("completed ({count} total jobs)").into_bytes(),
                 );
                 state.push_stream_event(format!("[infer] {out}"));
+            }
+            return Ok(written);
+        }
+
+        if norm == "/actions/wasm" {
+            let (written, blobs_opt) = {
+                let mut state = self.inner.write().map_err(|_| NsError::ReadOnly)?;
+                let written = state.mem.write(&norm, data)?;
+                (written, state.blobs.clone())
+            };
+            let raw = String::from_utf8_lossy(data).trim().to_string();
+            let mut parts = raw.split_whitespace();
+            let out = match parts.next() {
+                None => {
+                    "error | invalid_uri | expected hash://blake3:<64-hex> [arg_i32]".to_string()
+                }
+                Some(uri_str) => match parse_hash_uri(uri_str) {
+                    None => format!(
+                        "error | invalid_uri | expected hash://blake3:<64-hex> (got '{uri_str}')"
+                    ),
+                    Some(digest) => {
+                        let short = &encode_hex(&digest)[..16];
+                        let parsed_arg = match parts.next() {
+                            None => Ok(0i32),
+                            Some(arg_str) => arg_str.parse::<i32>().map_err(|_| arg_str),
+                        };
+                        match parsed_arg {
+                            Err(bad) => {
+                                format!("error | invalid_arg | hash={short} | bad i32 '{bad}'")
+                            }
+                            Ok(arg) => {
+                                let blob_bytes = blobs_opt.as_ref().and_then(|lock| {
+                                    lock.read().ok().and_then(|store| store.get(&digest).ok())
+                                });
+                                match blob_bytes {
+                                    None => format!("error | not_found | hash={short}"),
+                                    Some(wasm_bytes) => match run_edge_wasm(
+                                        &wasm_bytes,
+                                        Some(uri_str),
+                                        arg,
+                                        DEFAULT_EDGE_FUEL_LIMIT,
+                                    ) {
+                                        Ok(res) => format!(
+                                            "ok | hash={short} | result={} | fuel_used={}",
+                                            res.result, res.fuel_used
+                                        ),
+                                        Err(WasmError::FuelExhausted) => format!(
+                                            "error | fuel_exhausted | hash={short} | limit={DEFAULT_EDGE_FUEL_LIMIT}"
+                                        ),
+                                        Err(e) => {
+                                            format!("error | wasm_error | hash={short} | {e}")
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                },
+            };
+            if let Ok(mut state) = self.inner.write() {
+                state.mem.insert("/actions/wasm/out", out.as_bytes().to_vec());
+                state.push_stream_event(format!("[wasm] {out}"));
             }
             return Ok(written);
         }
@@ -1736,18 +1808,481 @@ impl Namespace for RemotePeerNamespace {
 /// Shared dynamic registry of mounted remote peers keyed by peer name.
 type PeerMountRegistry = Arc<RwLock<BTreeMap<String, (MountSpec, RemotePeerNamespace)>>>;
 
-/// Unified [`Namespace`] combining local node state and dynamically mounted
-/// remote peers under `/net/<peer>` so newly discovered peers become reachable
-/// immediately across all active sessions without restarting `lugosid`.
+const MAX_DIR_LIST_ENTRIES: usize = 2_000;
+const MAX_UI_INDEX_ENTRIES: usize = 200;
+const SKIP_DIR_NAMES: &[&str] = &[".git", "node_modules", "target"];
+
+fn format_human_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn infer_mime_for_file(path: &Path, header: &[u8]) -> MimeType {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        match ext.to_ascii_lowercase().as_str() {
+            "wasm" => return MimeType::Wasm,
+            "png" => return MimeType::Png,
+            "webp" => return MimeType::Webp,
+            "mp4" | "m4v" | "mov" => return MimeType::Mp4,
+            "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" => return MimeType::Audio,
+            "json" | "jsonl" => return MimeType::Json,
+            "md" | "markdown" => return MimeType::Markdown,
+            "sxui" => return MimeType::Sxui,
+            "txt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "html" | "htm" | "css" | "toml"
+            | "yaml" | "yml" | "xml" | "svg" | "csv" | "sh" | "py" | "c" | "h" | "cpp"
+            | "go" | "log" => return MimeType::Utf8,
+            _ => {}
+        }
+    }
+
+    if header.starts_with(b"SXUI") {
+        MimeType::Sxui
+    } else if header.starts_with(b"\0asm") {
+        MimeType::Wasm
+    } else if header.starts_with(b"\x89PNG") {
+        MimeType::Png
+    } else if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        MimeType::Webp
+    } else if header.len() >= 8 && &header[4..8] == b"ftyp" {
+        MimeType::Mp4
+    } else if header.starts_with(b"ID3")
+        || (header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WAVE")
+    {
+        MimeType::Audio
+    } else {
+        MimeType::OctetStream
+    }
+}
+
+/// Read-only filesystem directory mounted into an SXP namespace with strict traversal
+/// protection, constant-RAM byte-range reads, streaming BLAKE3 ETags, and an
+/// auto-generated binary `SXUI` directory index.
+#[derive(Clone)]
+struct ReadOnlyDirNamespace {
+    root: PathBuf,
+    mount_prefix: String,
+    link_prefix: String,
+}
+
+impl ReadOnlyDirNamespace {
+    fn new(root_dir: &Path, mount_prefix: &str, link_prefix: &str) -> Result<Self, String> {
+        let root = fs::canonicalize(root_dir).map_err(|e| {
+            format!(
+                "failed to canonicalize serve-dir '{}': {e}",
+                root_dir.display()
+            )
+        })?;
+        if !root.is_dir() {
+            return Err(format!("serve-dir '{}' is not a directory", root.display()));
+        }
+        let clean_mount = {
+            let trimmed = mount_prefix.trim_matches('/');
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                format!("/{trimmed}")
+            }
+        };
+        let clean_link = link_prefix.trim_end_matches('/').to_string();
+        Ok(Self {
+            root,
+            mount_prefix: clean_mount,
+            link_prefix: clean_link,
+        })
+    }
+
+    fn has_traversal(path: &str) -> bool {
+        path.contains('\0')
+            || path.contains('\\')
+            || path.split('/').any(|seg| seg == "..")
+    }
+
+    fn mount_root_path(&self) -> String {
+        if self.mount_prefix.is_empty() {
+            "/".to_string()
+        } else {
+            self.mount_prefix.clone()
+        }
+    }
+
+    fn full_path_for_rel(&self, rel: &str) -> String {
+        let clean = rel.trim_start_matches('/');
+        if self.mount_prefix.is_empty() {
+            format!("/{clean}")
+        } else if clean.is_empty() {
+            self.mount_prefix.clone()
+        } else {
+            format!("{}/{clean}", self.mount_prefix)
+        }
+    }
+
+    fn strip_mount<'a>(&self, norm_path: &'a str) -> Option<&'a str> {
+        if self.mount_prefix.is_empty() {
+            Some(norm_path.trim_start_matches('/'))
+        } else if norm_path == self.mount_prefix {
+            Some("")
+        } else {
+            norm_path
+                .strip_prefix(&self.mount_prefix)
+                .and_then(|rest| rest.strip_prefix('/'))
+        }
+    }
+
+    fn resolve_file(&self, raw_path: &str) -> Result<PathBuf, NsError> {
+        if Self::has_traversal(raw_path) {
+            return Err(NsError::PermissionDenied);
+        }
+        let norm = normalize_simple(raw_path);
+        let rel = self.strip_mount(&norm).ok_or(NsError::NotFound)?;
+        if rel.is_empty() {
+            return Err(NsError::NotFound);
+        }
+        for comp in Path::new(rel).components() {
+            match comp {
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return Err(NsError::PermissionDenied),
+                std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+            }
+        }
+        let candidate = self.root.join(rel);
+        let canon = match fs::canonicalize(&candidate) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NsError::NotFound),
+            Err(_) => return Err(NsError::PermissionDenied),
+        };
+        if !canon.starts_with(&self.root) {
+            return Err(NsError::PermissionDenied);
+        }
+        if !canon.is_file() {
+            return Err(NsError::NotFound);
+        }
+        Ok(canon)
+    }
+
+    fn walk_files_with_sizes(&self) -> Vec<(String, u64)> {
+        let mut results = Vec::new();
+        let mut stack = vec![self.root.clone()];
+
+        while let Some(dir) = stack.pop() {
+            if results.len() >= MAX_DIR_LIST_ENTRIES {
+                break;
+            }
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+            entries.sort_by_key(|e| e.file_name());
+
+            for entry in entries {
+                if results.len() >= MAX_DIR_LIST_ENTRIES {
+                    break;
+                }
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let path = entry.path();
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canon.starts_with(&self.root) {
+                    continue;
+                }
+                if canon.is_dir() {
+                    if SKIP_DIR_NAMES.contains(&name_str.as_ref()) {
+                        continue;
+                    }
+                    stack.push(canon);
+                } else if canon.is_file() {
+                    let Ok(rel) = canon.strip_prefix(&self.root) else {
+                        continue;
+                    };
+                    let rel_unix: String = rel
+                        .components()
+                        .filter_map(|c| match c {
+                            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if rel_unix.is_empty() {
+                        continue;
+                    }
+                    let size = fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
+                    results.push((rel_unix, size));
+                }
+            }
+        }
+
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        results.dedup_by(|a, b| a.0 == b.0);
+        results
+    }
+
+    fn build_ui_index(&self) -> Vec<u8> {
+        let files = self.walk_files_with_sizes();
+        let dir_label = self
+            .root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("site");
+
+        let mut ui = UiBuilder::new();
+        let root = ui.add(
+            NO_NODE,
+            UiKind::StackV,
+            style::FILL,
+            &format!("X9 Directory :: {dir_label}"),
+            "",
+            0,
+        );
+        ui.add(
+            root,
+            UiKind::Text,
+            style::MONO,
+            &format!("{} file(s) • read-only X9 directory mount", files.len()),
+            "",
+            0,
+        );
+
+        let list = ui.add(
+            root,
+            UiKind::List,
+            style::FILL | style::SCROLL,
+            "Files",
+            "",
+            0,
+        );
+        for (rel, size) in files.iter().take(MAX_UI_INDEX_ENTRIES) {
+            let label = format!("{rel}  ({})", format_human_size(*size));
+            let binding = format!("{}/{rel}", self.link_prefix);
+            ui.add(
+                list,
+                UiKind::Link,
+                style::BORDER | style::MONO,
+                &label,
+                &binding,
+                0,
+            );
+        }
+        if files.len() > MAX_UI_INDEX_ENTRIES {
+            ui.add(
+                root,
+                UiKind::Text,
+                style::MONO,
+                &format!(
+                    "... and {} more file(s) (see /_ls for complete index)",
+                    files.len() - MAX_UI_INDEX_ENTRIES
+                ),
+                "",
+                0,
+            );
+        }
+
+        ui.encode()
+    }
+
+    fn root_mtime(&self) -> u64 {
+        fs::metadata(&self.root)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn slice_bytes(bytes: &[u8], offset: usize, max_len: usize) -> Vec<u8> {
+        if offset >= bytes.len() {
+            return Vec::new();
+        }
+        let end = offset.saturating_add(max_len).min(bytes.len());
+        bytes[offset..end].to_vec()
+    }
+}
+
+impl Namespace for ReadOnlyDirNamespace {
+    fn read(&self, path: &str, offset: usize, max_len: usize) -> Result<Vec<u8>, NsError> {
+        if Self::has_traversal(path) {
+            return Err(NsError::PermissionDenied);
+        }
+        let norm = normalize_simple(path);
+        let rel = self.strip_mount(&norm).ok_or(NsError::NotFound)?;
+
+        if rel == "ui/index" {
+            let ui_bytes = self.build_ui_index();
+            return Ok(Self::slice_bytes(&ui_bytes, offset, max_len));
+        }
+        if rel.is_empty() || rel == "_ls" {
+            let listing = self.list(&self.mount_root_path()).join("\n");
+            return Ok(Self::slice_bytes(listing.as_bytes(), offset, max_len));
+        }
+
+        let canon = self.resolve_file(path)?;
+        let meta = fs::metadata(&canon).map_err(|_| NsError::NotFound)?;
+        let file_len = meta.len();
+        if (offset as u64) >= file_len || max_len == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut file = fs::File::open(&canon).map_err(|_| NsError::NotFound)?;
+        file.seek(SeekFrom::Start(offset as u64))
+            .map_err(|_| NsError::NotFound)?;
+        let to_read = (max_len as u64).min(file_len - offset as u64);
+        let mut buf = Vec::with_capacity((to_read as usize).min(65536));
+        file.take(to_read)
+            .read_to_end(&mut buf)
+            .map_err(|_| NsError::NotFound)?;
+        Ok(buf)
+    }
+
+    fn write(&mut self, _path: &str, _data: &[u8]) -> Result<usize, NsError> {
+        Err(NsError::ReadOnly)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        if Self::has_traversal(path) {
+            return false;
+        }
+        let norm = normalize_simple(path);
+        let Some(rel) = self.strip_mount(&norm) else {
+            return false;
+        };
+        if rel.is_empty() || rel == "ui/index" || rel == "_ls" {
+            return true;
+        }
+        self.resolve_file(path).is_ok()
+    }
+
+    fn list(&self, prefix: &str) -> Vec<String> {
+        if Self::has_traversal(prefix) {
+            return Vec::new();
+        }
+        let norm_prefix = normalize_simple(prefix);
+        let mut paths = Vec::new();
+        let ui_path = self.full_path_for_rel("ui/index");
+        if path_matches_prefix(&ui_path, &norm_prefix) {
+            paths.push(ui_path);
+        }
+        for (rel, _) in self.walk_files_with_sizes() {
+            let full = self.full_path_for_rel(&rel);
+            if path_matches_prefix(&full, &norm_prefix) {
+                paths.push(full);
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    fn stat(&self, path: &str) -> Result<NodeStat, NsError> {
+        if Self::has_traversal(path) {
+            return Err(NsError::PermissionDenied);
+        }
+        let norm = normalize_simple(path);
+        let rel = self.strip_mount(&norm).ok_or(NsError::NotFound)?;
+
+        if rel == "ui/index" {
+            let bytes = self.build_ui_index();
+            let etag = *blake3::hash(&bytes).as_bytes();
+            return Ok(NodeStat {
+                size: bytes.len() as u64,
+                mtime: self.root_mtime(),
+                etag,
+                mime: MimeType::Sxui as u16,
+                mode: node_mode::READABLE,
+                reserved: [0u8; 12],
+            });
+        }
+        if rel.is_empty() || rel == "_ls" {
+            let bytes = self.list(&self.mount_root_path()).join("\n").into_bytes();
+            let etag = *blake3::hash(&bytes).as_bytes();
+            return Ok(NodeStat {
+                size: bytes.len() as u64,
+                mtime: self.root_mtime(),
+                etag,
+                mime: MimeType::Utf8 as u16,
+                mode: node_mode::READABLE,
+                reserved: [0u8; 12],
+            });
+        }
+
+        let canon = self.resolve_file(path)?;
+        let meta = fs::metadata(&canon).map_err(|_| NsError::NotFound)?;
+        let size = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut file = fs::File::open(&canon).map_err(|_| NsError::NotFound)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut header = [0u8; 64];
+        let mut header_len = 0usize;
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|_| NsError::NotFound)?;
+            if n == 0 {
+                break;
+            }
+            if header_len < header.len() {
+                let take = (header.len() - header_len).min(n);
+                header[header_len..header_len + take].copy_from_slice(&buf[..take]);
+                header_len += take;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let etag = *hasher.finalize().as_bytes();
+        let mime = infer_mime_for_file(&canon, &header[..header_len]);
+
+        Ok(NodeStat {
+            size,
+            mtime,
+            etag,
+            mime: mime as u16,
+            mode: node_mode::READABLE,
+            reserved: [0u8; 12],
+        })
+    }
+}
+
+/// Unified [`Namespace`] combining local node state, dynamically mounted
+/// remote peers under `/net/<peer>`, and an optional read-only directory under `/site`
+/// so newly discovered peers become reachable immediately across all active sessions
+/// without restarting `lugosid`.
 #[derive(Clone)]
 struct DynamicNamespace {
     local: SharedNamespace,
     peers: PeerMountRegistry,
+    serve_dir: Option<ReadOnlyDirNamespace>,
 }
 
 impl DynamicNamespace {
     fn new(local: SharedNamespace, peers: PeerMountRegistry) -> Self {
-        Self { local, peers }
+        Self {
+            local,
+            peers,
+            serve_dir: None,
+        }
+    }
+
+    fn with_serve_dir(mut self, serve_dir: Option<ReadOnlyDirNamespace>) -> Self {
+        self.serve_dir = serve_dir;
+        self
+    }
+
+    fn is_site_path(norm_path: &str) -> bool {
+        norm_path == "/site" || norm_path.starts_with("/site/")
     }
 
     fn resolve_peer(&self, norm_path: &str) -> Option<(String, RemotePeerNamespace, String)> {
@@ -1765,6 +2300,25 @@ impl DynamicNamespace {
 impl Namespace for DynamicNamespace {
     fn read(&self, path: &str, offset: usize, max_len: usize) -> Result<Vec<u8>, NsError> {
         let norm = normalize_simple(path);
+        if Self::is_site_path(&norm) {
+            if let Some(ref dir) = self.serve_dir {
+                return dir.read(path, offset, max_len);
+            }
+        }
+        if norm == "/_ls" {
+            if let Some(ref dir) = self.serve_dir {
+                let mut paths = self.local.list("/");
+                paths.extend(dir.list("/site"));
+                paths.sort();
+                paths.dedup();
+                let listing = paths.join("\n");
+                return Ok(ReadOnlyDirNamespace::slice_bytes(
+                    listing.as_bytes(),
+                    offset,
+                    max_len,
+                ));
+            }
+        }
         if let Some((_, remote, rel)) = self.resolve_peer(&norm) {
             return remote.read(&rel, offset, max_len);
         }
@@ -1773,6 +2327,11 @@ impl Namespace for DynamicNamespace {
 
     fn write(&mut self, path: &str, data: &[u8]) -> Result<usize, NsError> {
         let norm = normalize_simple(path);
+        if Self::is_site_path(&norm) {
+            if let Some(ref mut dir) = self.serve_dir {
+                return dir.write(path, data);
+            }
+        }
         if let Some((_, mut remote, rel)) = self.resolve_peer(&norm) {
             return remote.write(&rel, data);
         }
@@ -1781,6 +2340,11 @@ impl Namespace for DynamicNamespace {
 
     fn exists(&self, path: &str) -> bool {
         let norm = normalize_simple(path);
+        if Self::is_site_path(&norm) {
+            if let Some(ref dir) = self.serve_dir {
+                return dir.exists(path);
+            }
+        }
         if let Some((_, remote, rel)) = self.resolve_peer(&norm) {
             return remote.exists(&rel);
         }
@@ -1789,6 +2353,11 @@ impl Namespace for DynamicNamespace {
 
     fn list(&self, prefix: &str) -> Vec<String> {
         let norm = normalize_simple(prefix);
+        if Self::is_site_path(&norm) {
+            if let Some(ref dir) = self.serve_dir {
+                return dir.list(prefix);
+            }
+        }
         if let Some((peer_name, remote, rel)) = self.resolve_peer(&norm) {
             return remote
                 .list(&rel)
@@ -1803,11 +2372,24 @@ impl Namespace for DynamicNamespace {
                 })
                 .collect();
         }
-        self.local.list(&norm)
+        let mut paths = self.local.list(&norm);
+        if norm == "/" {
+            if let Some(ref dir) = self.serve_dir {
+                paths.extend(dir.list("/site"));
+                paths.sort();
+                paths.dedup();
+            }
+        }
+        paths
     }
 
     fn stat(&self, path: &str) -> Result<NodeStat, NsError> {
         let norm = normalize_simple(path);
+        if Self::is_site_path(&norm) {
+            if let Some(ref dir) = self.serve_dir {
+                return dir.stat(path);
+            }
+        }
         if let Some((_, remote, rel)) = self.resolve_peer(&norm) {
             return remote.stat(&rel);
         }
@@ -2683,6 +3265,7 @@ struct SessionDeps {
     signing_key: SigningKey,
     ns: SharedNamespace,
     peers: PeerMountRegistry,
+    serve_dir: Option<ReadOnlyDirNamespace>,
     blobs: Arc<RwLock<DiskBlobStore>>,
     blob_writer: StreamingDiskBlobWriter,
     revocations: SharedRevocationList,
@@ -2774,7 +3357,8 @@ fn make_session(deps: &SessionDeps) -> Session<DynamicNamespace> {
         store: Arc::clone(&deps.blobs),
         ns: deps.ns.clone(),
     };
-    let dyn_ns = DynamicNamespace::new(deps.ns.clone(), Arc::clone(&deps.peers));
+    let dyn_ns = DynamicNamespace::new(deps.ns.clone(), Arc::clone(&deps.peers))
+        .with_serve_dir(deps.serve_dir.clone());
     let mut session = Session::new(cap, dyn_ns);
     session.set_blob_provider(Box::new(provider));
     session.set_blob_writer(Box::new(deps.blob_writer.clone()));
@@ -3145,6 +3729,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let node_name = cli.name.unwrap_or_else(detect_hostname);
 
+    let serve_dir = match cli.serve_dir.as_deref() {
+        Some(dir) => Some(ReadOnlyDirNamespace::new(dir, "/site", "xp://local/site")?),
+        None => None,
+    };
+
     let mut mount_specs = Vec::with_capacity(cli.mounts.len());
     for raw in &cli.mounts {
         mount_specs.push(parse_mount_spec(raw)?);
@@ -3352,6 +3941,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(http_addr) = http_bridge_addr {
         println!("  HTTP Bridge : http://{http_addr}");
     }
+    if let Some(ref dir) = serve_dir {
+        println!(
+            "  Serve Dir   : {} -> /site (xp://local/site)",
+            dir.root.display()
+        );
+    }
     println!(
         "  Discovery   : {}",
         if cli.no_discover {
@@ -3393,6 +3988,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         signing_key,
         ns: ns.clone(),
         peers: Arc::clone(&peers),
+        serve_dir: serve_dir.clone(),
         blobs: Arc::clone(&blobs),
         blob_writer,
         revocations,
@@ -3482,7 +4078,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Optional read-only HTTP/1.1 -> X9 bridge task
     if let Some(http_listener) = http_bridge_listener {
-        let http_ns = DynamicNamespace::new(ns.clone(), Arc::clone(&peers));
+        let http_ns = DynamicNamespace::new(ns.clone(), Arc::clone(&peers))
+            .with_serve_dir(serve_dir.clone());
         let http_blobs = Arc::clone(&blobs);
         tokio::spawn(async move {
             loop {
@@ -3563,6 +4160,7 @@ mod tests {
             signing_key,
             ns,
             peers,
+            serve_dir: None,
             blobs: store,
             blob_writer,
             revocations,
@@ -4715,5 +5313,233 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
             extract_json_string_field(r#"{"model":"llama3.2","response":"hello \"x9\"\nworld"}"#, "response"),
             Some("hello \"x9\"\nworld".to_string())
         );
+    }
+
+    #[test]
+    fn read_only_dir_namespace_serves_files_stat_ranges_sxui_and_blocks_traversal() {
+        let base = std::env::temp_dir().join(format!(
+            "lugosid_serve_dir_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("site");
+        let outside = base.join("secret.txt");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+
+        fs::write(&outside, b"TOP_SECRET_OUTSIDE_ROOT").unwrap();
+        fs::write(root.join("README.md"), b"# Hello X9\n0123456789abcdef").unwrap();
+        fs::write(root.join("data.json"), br#"{"ok":true}"#).unwrap();
+        fs::write(root.join("app.wasm"), b"\0asm\x01\x00\x00\x00").unwrap();
+        fs::write(root.join("sub/pic.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+        fs::write(root.join("raw.bin"), b"\xff\xfe\xfd\x00").unwrap();
+        fs::write(root.join(".git/HEAD"), b"ref: refs/heads/main").unwrap();
+        fs::write(root.join("node_modules/pkg/index.js"), b"module.exports = 1;").unwrap();
+        fs::write(root.join("target/debug/out"), b"build").unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&outside, root.join("escape_link.txt"));
+        }
+
+        let mut dir_ns =
+            ReadOnlyDirNamespace::new(&root, "/site", "xp://local/site").unwrap();
+
+        // 1. Byte-range read(offset, max_len)
+        let slice = dir_ns.read("/site/README.md", 11, 10).unwrap();
+        assert_eq!(slice, b"0123456789");
+        let eof = dir_ns.read("/site/README.md", 9999, 64).unwrap();
+        assert!(eof.is_empty());
+
+        // 2. Real NodeStat (size, mtime, BLAKE3 ETag, MIME, read-only mode)
+        let md_stat = dir_ns.stat("/site/README.md").unwrap();
+        assert_eq!(md_stat.size, b"# Hello X9\n0123456789abcdef".len() as u64);
+        assert!(md_stat.mtime > 0);
+        assert_eq!(
+            md_stat.etag,
+            *blake3::hash(b"# Hello X9\n0123456789abcdef").as_bytes()
+        );
+        assert_eq!(MimeType::from_u16(md_stat.mime), MimeType::Markdown);
+        assert_eq!(md_stat.mode, node_mode::READABLE);
+
+        assert_eq!(
+            MimeType::from_u16(dir_ns.stat("/site/data.json").unwrap().mime),
+            MimeType::Json
+        );
+        assert_eq!(
+            MimeType::from_u16(dir_ns.stat("/site/app.wasm").unwrap().mime),
+            MimeType::Wasm
+        );
+        assert_eq!(
+            MimeType::from_u16(dir_ns.stat("/site/sub/pic.png").unwrap().mime),
+            MimeType::Png
+        );
+        assert_eq!(
+            MimeType::from_u16(dir_ns.stat("/site/raw.bin").unwrap().mime),
+            MimeType::OctetStream
+        );
+
+        // 3. Writes strictly rejected
+        assert_eq!(dir_ns.write("/site/README.md", b"nope"), Err(NsError::ReadOnly));
+
+        // 4. Listing skips .git, node_modules, target and includes /site/ui/index
+        let listed = dir_ns.list("/site");
+        assert!(listed.contains(&"/site/README.md".to_string()));
+        assert!(listed.contains(&"/site/sub/pic.png".to_string()));
+        assert!(listed.contains(&"/site/ui/index".to_string()));
+        assert!(!listed.iter().any(|p| p.contains(".git")));
+        assert!(!listed.iter().any(|p| p.contains("node_modules")));
+        assert!(!listed.iter().any(|p| p.contains("target")));
+
+        // 5. Auto-generated binary SXUI at /site/ui/index
+        let ui_stat = dir_ns.stat("/site/ui/index").unwrap();
+        assert_eq!(MimeType::from_u16(ui_stat.mime), MimeType::Sxui);
+        let ui_bytes = dir_ns.read("/site/ui/index", 0, 65536).unwrap();
+        assert!(ui_bytes.starts_with(b"SXUI"));
+        let view = UiTreeView::parse(&ui_bytes).unwrap();
+        let mut found_readme_link = false;
+        for i in 0..view.node_count() {
+            let n = view.node(i).unwrap();
+            if UiKind::from_u8(n.kind) == Some(UiKind::Link)
+                && view.binding(&n) == "xp://local/site/README.md"
+            {
+                found_readme_link = true;
+                assert!(view.label(&n).contains("README.md"));
+            }
+        }
+        assert!(found_readme_link, "SXUI index must link to xp://local/site/README.md");
+
+        // 6. Strict traversal & symlink escape rejection
+        assert_eq!(
+            dir_ns.read("/site/../secret.txt", 0, 64),
+            Err(NsError::PermissionDenied)
+        );
+        assert_eq!(
+            dir_ns.read("/site/sub/../../secret.txt", 0, 64),
+            Err(NsError::PermissionDenied)
+        );
+        assert_eq!(
+            dir_ns.stat("/site/../secret.txt"),
+            Err(NsError::PermissionDenied)
+        );
+        assert!(!dir_ns.exists("/site/../secret.txt"));
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                dir_ns.read("/site/escape_link.txt", 0, 64),
+                Err(NsError::PermissionDenied)
+            );
+            assert!(!dir_ns.exists("/site/escape_link.txt"));
+        }
+
+        // 7. DynamicNamespace integration + CLI flag parsing
+        let ns = test_namespace();
+        let dyn_ns = DynamicNamespace::new(ns, Arc::new(RwLock::new(BTreeMap::new())))
+            .with_serve_dir(Some(dir_ns));
+        assert!(dyn_ns.exists("/site/README.md"));
+        assert_eq!(
+            dyn_ns.read("/site/../secret.txt", 0, 64),
+            Err(NsError::PermissionDenied)
+        );
+        let root_ls = String::from_utf8(dyn_ns.read("/_ls", 0, 65536).unwrap()).unwrap();
+        assert!(root_ls.contains("/site/README.md"));
+        assert!(root_ls.contains("/site/ui/index"));
+
+        let parsed = Cli::try_parse_from(["x9d", "--serve-dir", "/tmp/demo"]).unwrap();
+        assert_eq!(parsed.serve_dir, Some(PathBuf::from("/tmp/demo")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn actions_wasm_executes_verified_blob_with_fuel_metering() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "x9_wasm_edge_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let store = Arc::new(RwLock::new(DiskBlobStore::open(&tmp_dir).unwrap()));
+
+        // Minimal valid WASM module: (func (export "run") (param i32) (result i32) (i32.add (i32.mul (local.get 0) (i32.const 2)) (i32.const 1)))
+        let mut wasm_double_plus_one = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+        // Type section (id=1): 1 type: (i32) -> i32
+        push_wasm_section(&mut wasm_double_plus_one, 1, &[1, 0x60, 1, 0x7F, 1, 0x7F]);
+        // Function section (id=3): 1 func of type 0
+        push_wasm_section(&mut wasm_double_plus_one, 3, &[1, 0]);
+        // Export section (id=7): export "run" as func 0
+        let mut exp = vec![1];
+        push_wasm_str(&mut exp, "run");
+        exp.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut wasm_double_plus_one, 7, &exp);
+        // Code section (id=10): 0 locals, local.get 0, i32.const 2, i32.mul, i32.const 1, i32.add, end
+        let body = [0x00, 0x20, 0x00, 0x41, 0x02, 0x6C, 0x41, 0x01, 0x6A, 0x0B];
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        push_wasm_section(&mut wasm_double_plus_one, 10, &code);
+
+        // Minimal infinite-loop WASM module: (func (export "run") (result i32) (loop $L (br $L)) (i32.const 0))
+        let mut wasm_loop = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(&mut wasm_loop, 1, &[1, 0x60, 0, 1, 0x7F]);
+        push_wasm_section(&mut wasm_loop, 3, &[1, 0]);
+        push_wasm_section(&mut wasm_loop, 7, &exp);
+        let loop_body = [0x00, 0x03, 0x40, 0x0C, 0x00, 0x0B, 0x41, 0x00, 0x0B];
+        let mut loop_code = vec![1, loop_body.len() as u8];
+        loop_code.extend_from_slice(&loop_body);
+        push_wasm_section(&mut wasm_loop, 10, &loop_code);
+
+        let (ok_uri, loop_uri) = {
+            let mut s = store.write().unwrap();
+            let m1 = s.put(&wasm_double_plus_one).unwrap();
+            let m2 = s.put(&wasm_loop).unwrap();
+            (format_hash_uri(&m1.root_hash), format_hash_uri(&m2.root_hash))
+        };
+
+        let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let seeded = SeededBlobs::from_hashes();
+        let mut ns = SharedNamespace {
+            inner: Arc::new(RwLock::new(NodeState::new(
+                "wasm-unit",
+                String::new(),
+                signing_key,
+                &seeded,
+                Some(Arc::clone(&store)),
+                SharedRevocationList::new(),
+                Vec::new(),
+            ))),
+        };
+
+        assert!(ns.exists("/actions/wasm"));
+        assert!(ns.exists("/actions/wasm/out"));
+
+        // 1. Valid WASM module with arg 20 -> 20 * 2 + 1 = 41
+        ns.write("/actions/wasm", format!("{ok_uri} 20").as_bytes())
+            .unwrap();
+        let out = String::from_utf8(ns.read("/actions/wasm/out", 0, 512).unwrap()).unwrap();
+        assert!(out.starts_with("ok | hash="), "unexpected wasm output: {out}");
+        assert!(out.contains("| result=41 |"), "expected result=41, got: {out}");
+        assert!(out.contains("| fuel_used="), "expected fuel_used, got: {out}");
+
+        // 2. Infinite loop WASM module -> killed cleanly by fuel meter
+        ns.write("/actions/wasm", loop_uri.as_bytes()).unwrap();
+        let out_loop = String::from_utf8(ns.read("/actions/wasm/out", 0, 512).unwrap()).unwrap();
+        assert!(
+            out_loop.starts_with("error | fuel_exhausted |"),
+            "expected fuel_exhausted, got: {out_loop}"
+        );
+
+        // 3. Missing blob URI -> structured not_found error
+        let missing_uri = format_hash_uri(&[0xEEu8; 32]);
+        ns.write("/actions/wasm", missing_uri.as_bytes()).unwrap();
+        let out_missing = String::from_utf8(ns.read("/actions/wasm/out", 0, 512).unwrap()).unwrap();
+        assert!(
+            out_missing.starts_with("error | not_found |"),
+            "expected not_found, got: {out_missing}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

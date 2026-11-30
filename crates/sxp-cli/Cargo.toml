@@ -16,9 +16,12 @@ path = "src/main.rs"
 [dependencies]
 sxp-wire.workspace = true
 sxp-cap.workspace = true
+sxp-ui.workspace = true
+sxp-ns.workspace = true
 sxp-blob.workspace = true
 sxp-transport.workspace = true
 x9-sdk = { path = "../x9-sdk" }
+blake3.workspace = true
 ed25519-dalek.workspace = true
 tokio.workspace = true
 clap.workspace = true

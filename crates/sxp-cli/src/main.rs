@@ -1,29 +1,35 @@
 //! `x9` (`sxp`) — Native X9/SXP command-line client (replaces `curl`, `9p`, and `ipfs`).
 
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read as _, Seek as _, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use rand::RngCore;
 use sxp_blob::{format_hash_uri, parse_hash_uri, verify_blob, DiskBlobStore, CHUNK_SIZE};
 use sxp_cap::{Blake3Hash, CapToken, NodeId, Rights};
+use sxp_ns::{Namespace, NsError, Session};
 use sxp_transport::discovery::DEFAULT_MAX_SKEW_SECS;
 use sxp_transport::gossip::decode_and_verify_peer_table;
 use sxp_transport::nat::query_stun;
 use sxp_transport::onion::{send_via_onion, OnionHop};
 use sxp_transport::swarm::{PeerEndpoint, SwarmFetcher};
 use sxp_transport::{
-    encode_hex, fetch_blob_parallel, fetch_blob_resumable, parse_pubkey_hex, SxpUdpClient,
+    encode_hex, fetch_blob_parallel, fetch_blob_resumable, parse_pubkey_hex, Keypair,
+    SxpUdpClient, SxpUdpServer,
 };
+use sxp_ui::{style, UiBuilder, UiKind, NO_NODE};
 use sxp_wire::payload::{HashPutReq, ReadReq, StreamSubReq, WalkReq};
 use sxp_wire::{
-    flags, node_mode, FrameView, FrameWriter, MimeType, NodeStat, Opcode, Status, FRAME_HEADER_LEN,
+    flags, node_mode, FrameView, FrameWriter, MimeType, NodeStat, Opcode, Status, WireError,
+    FRAME_HEADER_LEN,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 const MAX_DECOMP_BUF: usize = 256 * 1024;
 
@@ -42,6 +48,17 @@ struct Cli {
 enum Commands {
     /// Run a self-contained 2-node encrypted X9 mesh showcase (Noise_IK, 2-hop Onion, Ed25519 STUN, BLAKE3 HashFetch)
     Demo,
+    /// Serve a local directory read-only over encrypted UDP+Noise_IK (X9's 1-command file server)
+    Serve {
+        /// Local directory to serve read-only at /
+        dir: PathBuf,
+        /// UDP+Noise_IK bind address
+        #[arg(long, default_value = "0.0.0.0:7978")]
+        udp_bind: String,
+        /// Optional read-only HTTP/1.1 -> X9 bridge bind address (e.g. 127.0.0.1:7980)
+        #[arg(long)]
+        http_bridge: Option<String>,
+    },
     /// Measure encrypted UDP+Noise_IK RTT via pipelined Walk(/telemetry/uptime)+Stat+Clunk probes
     Ping {
         /// Remote node UDP address (e.g. 127.0.0.1:7978)
@@ -128,6 +145,15 @@ enum Commands {
         pubkey_hex: String,
         /// Local file to upload
         file: PathBuf,
+    },
+    /// Recursively sync a local directory in 64 KiB BLAKE3 HashPut chunks and publish a canonical Directory Manifest
+    Sync {
+        /// Local directory to sync
+        dir: PathBuf,
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
     },
     /// Watch a synthetic file over UDP+Noise_IK and print timestamped live values
     Watch {
@@ -467,6 +493,15 @@ async fn push_blob_chunked(
     client: &SxpUdpClient,
     data: &[u8],
 ) -> Result<String, Box<dyn std::error::Error>> {
+    let mut seq = 1u64;
+    push_blob_chunked_with_seq(client, &mut seq, data).await
+}
+
+async fn push_blob_chunked_with_seq(
+    client: &SxpUdpClient,
+    seq: &mut u64,
+    data: &[u8],
+) -> Result<String, Box<dyn std::error::Error>> {
     let digest = Blake3Hash::hash_bytes(data).0;
 
     if data.is_empty() {
@@ -479,7 +514,9 @@ async fn push_blob_chunked(
         let mut body = vec![0u8; req.encoded_len()];
         let body_len = req.encode(&mut body).map_err(wire_err)?;
         let mut req_buf = vec![0u8; 256 + body_len];
-        let mut w = FrameWriter::new(&mut req_buf, 1, 1, 0, 0).map_err(wire_err)?;
+        let frame_seq = *seq;
+        *seq += 1;
+        let mut w = FrameWriter::new(&mut req_buf, 1, frame_seq, 0, 0).map_err(wire_err)?;
         w.push_op(Opcode::HashPut, 0, Status::Ok, &body[..body_len])
             .map_err(wire_err)?;
         let req_len = w.finish().map_err(wire_err)?;
@@ -510,7 +547,9 @@ async fn push_blob_chunked(
         let mut body = vec![0u8; req.encoded_len()];
         let body_len = req.encode(&mut body).map_err(wire_err)?;
         let mut req_buf = vec![0u8; 256 + body_len];
-        let mut w = FrameWriter::new(&mut req_buf, 1, (idx + 1) as u64, 0, 0).map_err(wire_err)?;
+        let frame_seq = *seq;
+        *seq += 1;
+        let mut w = FrameWriter::new(&mut req_buf, 1, frame_seq, 0, 0).map_err(wire_err)?;
         w.push_op(Opcode::HashPut, 0, Status::Ok, &body[..body_len])
             .map_err(wire_err)?;
         let req_len = w.finish().map_err(wire_err)?;
@@ -530,6 +569,113 @@ async fn push_blob_chunked(
     }
 
     Ok(format_hash_uri(&digest))
+}
+
+const SYNC_MAX_FILES: usize = 2_000;
+const SYNC_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncManifestEntry {
+    rel_path: String,
+    size: u64,
+    blake3_hex: String,
+}
+
+fn collect_sync_files(root: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn std::error::Error>> {
+    if !root.is_dir() {
+        return Err(format!("sync path '{}' is not a directory", root.display()).into());
+    }
+    let mut files = Vec::new();
+    walk_sync_dir(root, root, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+fn walk_sync_dir(
+    root: &Path,
+    current: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let path = entry.path();
+        if ft.is_dir() {
+            let name = entry.file_name();
+            if let Some(s) = name.to_str() {
+                if SYNC_SKIP_DIRS.contains(&s) {
+                    continue;
+                }
+            }
+            walk_sync_dir(root, &path, out)?;
+        } else if ft.is_file() {
+            if out.len() >= SYNC_MAX_FILES {
+                return Err(format!(
+                    "directory '{}' exceeds maximum sync limit of {SYNC_MAX_FILES} files",
+                    root.display()
+                )
+                .into());
+            }
+            let rel = path.strip_prefix(root)?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_str, path));
+        }
+    }
+    Ok(())
+}
+
+fn format_sync_manifest(entries: &[SyncManifestEntry]) -> String {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let mut out = String::new();
+    for entry in sorted {
+        out.push_str(&format!(
+            "{}\t{}\t{}\n",
+            entry.rel_path, entry.size, entry.blake3_hex
+        ));
+    }
+    out
+}
+
+async fn run_sync(
+    dir: PathBuf,
+    addr: String,
+    pubkey_hex: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let files = collect_sync_files(&dir)?;
+    let socket_addr: SocketAddr = addr.parse()?;
+    let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+    let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+    let mut seq = 1u64;
+
+    let mut entries = Vec::with_capacity(files.len());
+    let mut total_bytes: u64 = 0;
+
+    for (rel_path, full_path) in files {
+        let data = fs::read(&full_path)?;
+        let size = data.len() as u64;
+        let uri = push_blob_chunked_with_seq(&client, &mut seq, &data).await?;
+        let blake3_hex = uri.strip_prefix("hash://blake3:").unwrap_or(&uri).to_string();
+        println!("{rel_path} -> {uri}");
+        total_bytes += size;
+        entries.push(SyncManifestEntry {
+            rel_path,
+            size,
+            blake3_hex,
+        });
+    }
+
+    let manifest = format_sync_manifest(&entries);
+    let manifest_uri = push_blob_chunked_with_seq(&client, &mut seq, manifest.as_bytes()).await?;
+    println!(
+        "manifest: {manifest_uri} ({} files, {total_bytes} bytes)",
+        entries.len()
+    );
+    Ok(())
 }
 
 fn now_unix_secs() -> u64 {
@@ -1106,6 +1252,668 @@ async fn run_demo() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+const MAX_SERVE_LIST_ENTRIES: usize = 2_000;
+const MAX_SERVE_UI_ENTRIES: usize = 200;
+const SERVE_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target"];
+
+fn normalize_serve_path(path: &str) -> String {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn serve_path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return true;
+    }
+    if path == prefix {
+        return true;
+    }
+    path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
+fn format_serve_human_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn infer_serve_mime(path: &Path, header: &[u8]) -> MimeType {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        match ext.to_ascii_lowercase().as_str() {
+            "wasm" => return MimeType::Wasm,
+            "png" => return MimeType::Png,
+            "webp" => return MimeType::Webp,
+            "mp4" | "m4v" | "mov" => return MimeType::Mp4,
+            "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" => return MimeType::Audio,
+            "json" | "jsonl" => return MimeType::Json,
+            "md" | "markdown" => return MimeType::Markdown,
+            "sxui" => return MimeType::Sxui,
+            "txt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "html" | "htm" | "css" | "toml"
+            | "yaml" | "yml" | "xml" | "svg" | "csv" | "sh" | "py" | "c" | "h" | "cpp"
+            | "go" | "log" => return MimeType::Utf8,
+            _ => {}
+        }
+    }
+
+    if header.starts_with(b"SXUI") {
+        MimeType::Sxui
+    } else if header.starts_with(b"\0asm") {
+        MimeType::Wasm
+    } else if header.starts_with(b"\x89PNG") {
+        MimeType::Png
+    } else if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        MimeType::Webp
+    } else if header.len() >= 8 && &header[4..8] == b"ftyp" {
+        MimeType::Mp4
+    } else if header.starts_with(b"ID3")
+        || (header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WAVE")
+    {
+        MimeType::Audio
+    } else {
+        MimeType::OctetStream
+    }
+}
+
+/// Read-only filesystem namespace mounted at `/` for `x9 serve <dir>`.
+#[derive(Clone)]
+struct ServeDirNamespace {
+    root: PathBuf,
+}
+
+impl ServeDirNamespace {
+    fn new(root_dir: &Path) -> Result<Self, String> {
+        let root = fs::canonicalize(root_dir).map_err(|e| {
+            format!(
+                "failed to canonicalize directory '{}': {e}",
+                root_dir.display()
+            )
+        })?;
+        if !root.is_dir() {
+            return Err(format!("'{}' is not a directory", root.display()));
+        }
+        Ok(Self { root })
+    }
+
+    fn has_traversal(path: &str) -> bool {
+        path.contains('\0')
+            || path.contains('\\')
+            || path.split('/').any(|seg| seg == "..")
+    }
+
+    fn resolve_file(&self, raw_path: &str) -> Result<PathBuf, NsError> {
+        if Self::has_traversal(raw_path) {
+            return Err(NsError::PermissionDenied);
+        }
+        let norm = normalize_serve_path(raw_path);
+        let rel = norm.trim_start_matches('/');
+        if rel.is_empty() {
+            return Err(NsError::NotFound);
+        }
+        for comp in Path::new(rel).components() {
+            match comp {
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return Err(NsError::PermissionDenied),
+                std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+            }
+        }
+        let candidate = self.root.join(rel);
+        let canon = match fs::canonicalize(&candidate) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(NsError::NotFound),
+            Err(_) => return Err(NsError::PermissionDenied),
+        };
+        if !canon.starts_with(&self.root) {
+            return Err(NsError::PermissionDenied);
+        }
+        if !canon.is_file() {
+            return Err(NsError::NotFound);
+        }
+        Ok(canon)
+    }
+
+    fn walk_files_with_sizes(&self) -> Vec<(String, u64)> {
+        let mut results = Vec::new();
+        let mut stack = vec![self.root.clone()];
+
+        while let Some(dir) = stack.pop() {
+            if results.len() >= MAX_SERVE_LIST_ENTRIES {
+                break;
+            }
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+            entries.sort_by_key(|e| e.file_name());
+
+            for entry in entries {
+                if results.len() >= MAX_SERVE_LIST_ENTRIES {
+                    break;
+                }
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let path = entry.path();
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canon.starts_with(&self.root) {
+                    continue;
+                }
+                if canon.is_dir() {
+                    if SERVE_SKIP_DIRS.contains(&name_str.as_ref()) {
+                        continue;
+                    }
+                    stack.push(canon);
+                } else if canon.is_file() {
+                    let Ok(rel) = canon.strip_prefix(&self.root) else {
+                        continue;
+                    };
+                    let rel_unix: String = rel
+                        .components()
+                        .filter_map(|c| match c {
+                            std::path::Component::Normal(s) => {
+                                Some(s.to_string_lossy().into_owned())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if rel_unix.is_empty() {
+                        continue;
+                    }
+                    let size = fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
+                    results.push((rel_unix, size));
+                }
+            }
+        }
+
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        results.dedup_by(|a, b| a.0 == b.0);
+        results
+    }
+
+    fn build_ui_index(&self) -> Vec<u8> {
+        let files = self.walk_files_with_sizes();
+        let dir_label = self
+            .root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("root");
+
+        let mut ui = UiBuilder::new();
+        let root = ui.add(
+            NO_NODE,
+            UiKind::StackV,
+            style::FILL,
+            &format!("X9 Serve :: {dir_label}"),
+            "",
+            0,
+        );
+        ui.add(
+            root,
+            UiKind::Text,
+            style::MONO,
+            &format!("{} file(s) • encrypted UDP+Noise_IK file server", files.len()),
+            "",
+            0,
+        );
+
+        let list = ui.add(
+            root,
+            UiKind::List,
+            style::FILL | style::SCROLL,
+            "Files",
+            "",
+            0,
+        );
+        for (rel, size) in files.iter().take(MAX_SERVE_UI_ENTRIES) {
+            let label = format!("{rel}  ({})", format_serve_human_size(*size));
+            let binding = format!("xp://local/{rel}");
+            ui.add(
+                list,
+                UiKind::Link,
+                style::BORDER | style::MONO,
+                &label,
+                &binding,
+                0,
+            );
+        }
+        if files.len() > MAX_SERVE_UI_ENTRIES {
+            ui.add(
+                root,
+                UiKind::Text,
+                style::MONO,
+                &format!(
+                    "... and {} more file(s) (see /_ls for complete index)",
+                    files.len() - MAX_SERVE_UI_ENTRIES
+                ),
+                "",
+                0,
+            );
+        }
+
+        ui.encode()
+    }
+
+    fn root_mtime(&self) -> u64 {
+        fs::metadata(&self.root)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn slice_bytes(bytes: &[u8], offset: usize, max_len: usize) -> Vec<u8> {
+        if offset >= bytes.len() {
+            return Vec::new();
+        }
+        let end = offset.saturating_add(max_len).min(bytes.len());
+        bytes[offset..end].to_vec()
+    }
+}
+
+impl Namespace for ServeDirNamespace {
+    fn read(&self, path: &str, offset: usize, max_len: usize) -> Result<Vec<u8>, NsError> {
+        if Self::has_traversal(path) {
+            return Err(NsError::PermissionDenied);
+        }
+        let norm = normalize_serve_path(path);
+        if norm == "/ui/index" {
+            let ui_bytes = self.build_ui_index();
+            return Ok(Self::slice_bytes(&ui_bytes, offset, max_len));
+        }
+        if norm == "/" || norm == "/_ls" {
+            let listing = self.list("/").join("\n");
+            return Ok(Self::slice_bytes(listing.as_bytes(), offset, max_len));
+        }
+
+        let canon = self.resolve_file(path)?;
+        let meta = fs::metadata(&canon).map_err(|_| NsError::NotFound)?;
+        let file_len = meta.len();
+        if (offset as u64) >= file_len || max_len == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut file = fs::File::open(&canon).map_err(|_| NsError::NotFound)?;
+        file.seek(SeekFrom::Start(offset as u64))
+            .map_err(|_| NsError::NotFound)?;
+        let to_read = (max_len as u64).min(file_len - offset as u64);
+        let mut buf = Vec::with_capacity((to_read as usize).min(65536));
+        file.take(to_read)
+            .read_to_end(&mut buf)
+            .map_err(|_| NsError::NotFound)?;
+        Ok(buf)
+    }
+
+    fn write(&mut self, _path: &str, _data: &[u8]) -> Result<usize, NsError> {
+        Err(NsError::ReadOnly)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        if Self::has_traversal(path) {
+            return false;
+        }
+        let norm = normalize_serve_path(path);
+        if norm == "/" || norm == "/ui/index" || norm == "/_ls" {
+            return true;
+        }
+        self.resolve_file(path).is_ok()
+    }
+
+    fn list(&self, prefix: &str) -> Vec<String> {
+        if Self::has_traversal(prefix) {
+            return Vec::new();
+        }
+        let norm_prefix = normalize_serve_path(prefix);
+        let mut paths = Vec::new();
+        if serve_path_matches_prefix("/ui/index", &norm_prefix) {
+            paths.push("/ui/index".to_string());
+        }
+        for (rel, _) in self.walk_files_with_sizes() {
+            let full = format!("/{rel}");
+            if serve_path_matches_prefix(&full, &norm_prefix) {
+                paths.push(full);
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    fn stat(&self, path: &str) -> Result<NodeStat, NsError> {
+        if Self::has_traversal(path) {
+            return Err(NsError::PermissionDenied);
+        }
+        let norm = normalize_serve_path(path);
+        if norm == "/ui/index" {
+            let bytes = self.build_ui_index();
+            let etag = *blake3::hash(&bytes).as_bytes();
+            return Ok(NodeStat {
+                size: bytes.len() as u64,
+                mtime: self.root_mtime(),
+                etag,
+                mime: MimeType::Sxui as u16,
+                mode: node_mode::READABLE,
+                reserved: [0u8; 12],
+            });
+        }
+        if norm == "/" || norm == "/_ls" {
+            let bytes = self.list("/").join("\n").into_bytes();
+            let etag = *blake3::hash(&bytes).as_bytes();
+            return Ok(NodeStat {
+                size: bytes.len() as u64,
+                mtime: self.root_mtime(),
+                etag,
+                mime: MimeType::Utf8 as u16,
+                mode: node_mode::READABLE,
+                reserved: [0u8; 12],
+            });
+        }
+
+        let canon = self.resolve_file(path)?;
+        let meta = fs::metadata(&canon).map_err(|_| NsError::NotFound)?;
+        let size = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut file = fs::File::open(&canon).map_err(|_| NsError::NotFound)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut header = [0u8; 64];
+        let mut header_len = 0usize;
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|_| NsError::NotFound)?;
+            if n == 0 {
+                break;
+            }
+            if header_len < header.len() {
+                let take = (header.len() - header_len).min(n);
+                header[header_len..header_len + take].copy_from_slice(&buf[..take]);
+                header_len += take;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let etag = *hasher.finalize().as_bytes();
+        let mime = infer_serve_mime(&canon, &header[..header_len]);
+
+        Ok(NodeStat {
+            size,
+            mtime,
+            etag,
+            mime: mime as u16,
+            mode: node_mode::READABLE,
+            reserved: [0u8; 12],
+        })
+    }
+}
+
+fn dispatch_serve_with_compression(
+    session: &mut Session<ServeDirNamespace>,
+    req: &[u8],
+    resp: &mut [u8],
+    now_secs: u64,
+) -> Result<usize, WireError> {
+    let mut decomp_req;
+    let effective_req = if req.len() >= FRAME_HEADER_LEN && (req[5] & flags::COMPRESSED) != 0 {
+        decomp_req = vec![0u8; MAX_DECOMP_BUF];
+        let n = sxp_wire::decompress_frame_payload(req, &mut decomp_req)?;
+        &decomp_req[..n]
+    } else {
+        req
+    };
+
+    let mut raw_resp = vec![0u8; resp.len().max(128 * 1024)];
+    let raw_len = session.dispatch(effective_req, &mut raw_resp, now_secs)?;
+    sxp_wire::compress_frame_payload(&raw_resp[..raw_len], resp)
+}
+
+async fn write_serve_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    extra_headers: &str,
+    body: &[u8],
+) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\n\
+         {extra_headers}\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    if !body.is_empty() {
+        let _ = stream.write_all(body).await;
+    }
+    let _ = stream.flush().await;
+}
+
+async fn handle_serve_http_conn(mut stream: tokio::net::TcpStream, ns: ServeDirNamespace) {
+    let mut req_buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => return,
+        };
+        req_buf.extend_from_slice(&chunk[..n]);
+        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() >= 8192 {
+            break;
+        }
+    }
+
+    let Ok(req_text) = std::str::from_utf8(&req_buf) else {
+        write_serve_http_response(&mut stream, "400 Bad Request", "", b"Bad Request").await;
+        return;
+    };
+    let mut lines = req_text.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return;
+    };
+    let mut parts = request_line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return;
+    };
+    let Some(raw_target) = parts.next() else {
+        return;
+    };
+
+    if method != "GET" {
+        write_serve_http_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "Allow: GET\r\nContent-Type: text/plain; charset=utf-8\r\n",
+            b"Method Not Allowed",
+        )
+        .await;
+        return;
+    }
+
+    let mut if_none_match: Option<String> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("if-none-match") {
+                if_none_match = Some(val.trim().to_string());
+            }
+        }
+    }
+
+    let path_only = raw_target.split('?').next().unwrap_or(raw_target);
+    let target_path = if path_only == "/" || path_only.is_empty() {
+        "/_ls"
+    } else {
+        path_only
+    };
+
+    let stat = match ns.stat(target_path) {
+        Ok(s) => s,
+        Err(NsError::PermissionDenied) => {
+            write_serve_http_response(
+                &mut stream,
+                "403 Forbidden",
+                "Content-Type: text/plain; charset=utf-8\r\n",
+                b"Forbidden",
+            )
+            .await;
+            return;
+        }
+        Err(_) => {
+            write_serve_http_response(
+                &mut stream,
+                "404 Not Found",
+                "Content-Type: text/plain; charset=utf-8\r\n",
+                b"Not Found",
+            )
+            .await;
+            return;
+        }
+    };
+
+    let etag_hex = encode_hex(&stat.etag);
+    if let Some(inm) = if_none_match.as_deref() {
+        let matched = inm.split(',').any(|part| {
+            let clean = part.trim().trim_start_matches("W/").trim_matches('"');
+            clean.eq_ignore_ascii_case(&etag_hex)
+                || clean
+                    .strip_prefix("blake3:")
+                    .is_some_and(|hex| hex.eq_ignore_ascii_case(&etag_hex))
+        });
+        if matched {
+            let headers = format!("ETag: \"blake3:{etag_hex}\"\r\n");
+            write_serve_http_response(&mut stream, "304 Not Modified", &headers, &[]).await;
+            return;
+        }
+    }
+
+    let read_len = (stat.size as usize).clamp(1, 4 * 1024 * 1024);
+    let Ok(body) = ns.read(target_path, 0, read_len) else {
+        write_serve_http_response(
+            &mut stream,
+            "404 Not Found",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            b"Not Found",
+        )
+        .await;
+        return;
+    };
+
+    let content_type = MimeType::from_u16(stat.mime).as_str();
+    let headers = format!(
+        "Content-Type: {content_type}\r\n\
+         ETag: \"blake3:{etag_hex}\"\r\n"
+    );
+    write_serve_http_response(&mut stream, "200 OK", &headers, &body).await;
+}
+
+async fn run_serve(
+    dir: PathBuf,
+    udp_bind: String,
+    http_bridge: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir_ns = ServeDirNamespace::new(&dir)?;
+    let files = dir_ns.walk_files_with_sizes();
+
+    let mut sk_bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut sk_bytes);
+    let signing_key = SigningKey::from_bytes(&sk_bytes);
+    let node_id = NodeId::from_verifying_key(&signing_key.verifying_key());
+    let noise_kp = Keypair::generate()?;
+    let pubkey_hex = noise_kp.public_hex();
+
+    let udp_server = SxpUdpServer::bind(&udp_bind, noise_kp)
+        .await?
+        .with_signing_key(signing_key);
+    let udp_addr = udp_server.local_addr()?;
+
+    let http_addr = if let Some(bind_addr) = http_bridge.as_deref() {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let http_ns = dir_ns.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _peer)) => {
+                        tokio::spawn(handle_serve_http_conn(stream, http_ns.clone()));
+                    }
+                    Err(_) => continue,
+                }
+            }
+        });
+        Some(local_addr)
+    } else {
+        None
+    };
+
+    let example_addr = if udp_addr.ip().is_unspecified() {
+        format!("127.0.0.1:{}", udp_addr.port())
+    } else {
+        udp_addr.to_string()
+    };
+    let example_path = files
+        .first()
+        .map(|(rel, _)| format!("/{rel}"))
+        .unwrap_or_else(|| "/ui/index".to_string());
+
+    println!("============================================================");
+    println!("  x9 serve :: Encrypted Read-Only X9 File Server");
+    println!("  Directory   : {}", dir_ns.root.display());
+    println!("  Files       : {} file(s) (+ /ui/index, /_ls)", files.len());
+    println!("  NodeId      : {}", encode_hex(&node_id.0));
+    println!("  Noise PubKey: {pubkey_hex}");
+    println!("  UDP+Noise_IK: {udp_addr} (FLAG_COMPRESSED + STUN + Onion Relay)");
+    if let Some(addr) = http_addr {
+        println!("  HTTP Bridge : http://{addr}");
+    }
+    println!("------------------------------------------------------------");
+    println!("  Try:");
+    println!("    x9 ls   {example_addr} {pubkey_hex}");
+    println!("    x9 stat {example_addr} {pubkey_hex} {example_path}");
+    println!("    x9 cat  {example_addr} {pubkey_hex} {example_path}");
+    println!("============================================================");
+
+    let cap = CapToken::mint(
+        node_id,
+        NodeId::ANY,
+        Rights::READ.union(Rights::STREAM),
+        0,
+        0,
+        "/",
+    )
+    .map_err(|e| format!("failed to mint read-only root cap: {e:?}"))?;
+    let session = Arc::new(Mutex::new(Session::new(cap, dir_ns)));
+
+    udp_server
+        .serve(move |req, resp| {
+            let mut s = session.lock().expect("serve session lock poisoned");
+            dispatch_serve_with_compression(&mut s, req, resp, now_unix_secs())
+        })
+        .await?;
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -1113,6 +1921,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Demo => {
             run_demo().await?;
+        }
+        Commands::Serve {
+            dir,
+            udp_bind,
+            http_bridge,
+        } => {
+            run_serve(dir, udp_bind, http_bridge).await?;
         }
         Commands::Ping {
             addr,
@@ -1229,6 +2044,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
             let hash_uri = push_blob_chunked(&client, &data).await?;
             println!("{hash_uri}");
+        }
+        Commands::Sync {
+            dir,
+            addr,
+            pubkey_hex,
+        } => {
+            run_sync(dir, addr, pubkey_hex).await?;
         }
         Commands::Watch {
             addr,
@@ -1865,5 +2687,165 @@ mod tests {
     fn cli_parses_demo_subcommand() {
         let parsed = Cli::try_parse_from(["x9", "demo"]).unwrap();
         assert!(matches!(parsed.command, Commands::Demo));
+    }
+
+    #[test]
+    fn cli_parses_serve_subcommand_defaults_and_flags() {
+        let default_cmd = Cli::try_parse_from(["x9", "serve", "./public"]).unwrap();
+        match default_cmd.command {
+            Commands::Serve {
+                dir,
+                udp_bind,
+                http_bridge,
+            } => {
+                assert_eq!(dir, PathBuf::from("./public"));
+                assert_eq!(udp_bind, "0.0.0.0:7978");
+                assert_eq!(http_bridge, None);
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        let custom_cmd = Cli::try_parse_from([
+            "x9",
+            "serve",
+            "/tmp/site",
+            "--udp-bind",
+            "127.0.0.1:9978",
+            "--http-bridge",
+            "127.0.0.1:7980",
+        ])
+        .unwrap();
+        match custom_cmd.command {
+            Commands::Serve {
+                dir,
+                udp_bind,
+                http_bridge,
+            } => {
+                assert_eq!(dir, PathBuf::from("/tmp/site"));
+                assert_eq!(udp_bind, "127.0.0.1:9978");
+                assert_eq!(http_bridge.as_deref(), Some("127.0.0.1:7980"));
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serve_dir_namespace_serves_stat_ranges_sxui_and_blocks_traversal() {
+        use sxp_ui::UiTreeView;
+
+        let base = std::env::temp_dir().join(format!(
+            "x9_serve_cli_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("public");
+        let outside = base.join("outside.txt");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, b"OUTSIDE").unwrap();
+        fs::write(root.join("hello.txt"), b"Hello from X9 serve!").unwrap();
+        fs::write(root.join("clip.mp4"), b"\x00\x00\x00\x18ftypmp42").unwrap();
+
+        let mut ns = ServeDirNamespace::new(&root).unwrap();
+
+        assert_eq!(ns.read("/hello.txt", 6, 4).unwrap(), b"from");
+        let st = ns.stat("/hello.txt").unwrap();
+        assert_eq!(st.size, 20);
+        assert_eq!(st.etag, *blake3::hash(b"Hello from X9 serve!").as_bytes());
+        assert_eq!(MimeType::from_u16(st.mime), MimeType::Utf8);
+        assert_eq!(
+            MimeType::from_u16(ns.stat("/clip.mp4").unwrap().mime),
+            MimeType::Mp4
+        );
+        assert_eq!(ns.write("/hello.txt", b"x"), Err(NsError::ReadOnly));
+
+        let ui = ns.read("/ui/index", 0, 65536).unwrap();
+        assert!(ui.starts_with(b"SXUI"));
+        let view = UiTreeView::parse(&ui).unwrap();
+        assert!(view.node_count() >= 4);
+
+        let ls = String::from_utf8(ns.read("/_ls", 0, 65536).unwrap()).unwrap();
+        assert!(ls.contains("/hello.txt"));
+        assert!(ls.contains("/ui/index"));
+
+        assert_eq!(
+            ns.read("/../outside.txt", 0, 64),
+            Err(NsError::PermissionDenied)
+        );
+        assert_eq!(
+            ns.stat("/../outside.txt"),
+            Err(NsError::PermissionDenied)
+        );
+        assert!(!ns.exists("/../outside.txt"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_parses_sync_subcommand() {
+        let key = "a".repeat(64);
+        let parsed = Cli::try_parse_from(["x9", "sync", "./site", "127.0.0.1:7978", &key]).unwrap();
+        match parsed.command {
+            Commands::Sync {
+                dir,
+                addr,
+                pubkey_hex,
+            } => {
+                assert_eq!(dir, PathBuf::from("./site"));
+                assert_eq!(addr, "127.0.0.1:7978");
+                assert_eq!(pubkey_hex, key);
+            }
+            other => panic!("expected Sync, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_collect_files_and_manifest_skips_ignored_dirs_and_is_canonical() {
+        let base = std::env::temp_dir().join(format!(
+            "x9_sync_cli_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::create_dir_all(base.join(".git")).unwrap();
+        fs::create_dir_all(base.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(base.join("target/debug")).unwrap();
+
+        fs::write(base.join("z.txt"), b"zeta").unwrap();
+        fs::write(base.join("sub/a.txt"), b"alpha").unwrap();
+        fs::write(base.join(".git/config"), b"ignored").unwrap();
+        fs::write(base.join("node_modules/pkg/index.js"), b"ignored").unwrap();
+        fs::write(base.join("target/debug/app"), b"ignored").unwrap();
+
+        let files = collect_sync_files(&base).unwrap();
+        let rels: Vec<&str> = files.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(rels, vec!["sub/a.txt", "z.txt"]);
+
+        let entries: Vec<SyncManifestEntry> = files
+            .iter()
+            .map(|(rel_path, path)| {
+                let data = fs::read(path).unwrap();
+                let hex = blake3::hash(&data).to_hex().to_string();
+                SyncManifestEntry {
+                    rel_path: rel_path.clone(),
+                    size: data.len() as u64,
+                    blake3_hex: hex,
+                }
+            })
+            .collect();
+
+        // Pass reversed entries to confirm format_sync_manifest enforces canonical sort
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        let manifest = format_sync_manifest(&reversed);
+        let expected = format!(
+            "sub/a.txt\t5\t{}\nz.txt\t4\t{}\n",
+            blake3::hash(b"alpha").to_hex(),
+            blake3::hash(b"zeta").to_hex()
+        );
+        assert_eq!(manifest, expected);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -13,6 +13,12 @@ pub const CRDT_MAGIC: u32 = 0x5243_5853;
 /// Wire format version for `CrdtDelta`.
 pub const CRDT_VERSION: u8 = 1;
 
+/// Magic header `"SXLW"` for compact binary [`LwwMap`] wire encoding (`0x574C_5853`).
+pub const LWW_MAP_MAGIC: u32 = 0x574C_5853;
+
+/// Wire format version for [`LwwMap`].
+pub const LWW_MAP_VERSION: u8 = 1;
+
 // ---------------------------------------------------------------------------
 // Logical Clock & Replica Identity
 // ---------------------------------------------------------------------------
@@ -324,6 +330,182 @@ impl MapCrdt {
     /// Looks up the current value for `key`.
     pub fn get(&self, key: &str) -> Option<&[u8]> {
         self.entries.get(key).map(|(_, v)| v.as_slice())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State-Based LWW-Element-Map CRDT with Binary Wire Codec & BLAKE3 Digest
+// ---------------------------------------------------------------------------
+
+/// State-based Last-Writer-Wins Element Map keyed by
+/// `String -> (timestamp: u64, actor_id: u64, value: Vec<u8>)`.
+///
+/// Concurrent writes to the same key are resolved deterministically by comparing
+/// `(timestamp, actor_id, value)` lexicographically, guaranteeing strict
+/// commutativity, associativity, and idempotency across all replicas.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LwwMap {
+    entries: BTreeMap<String, (u64, u64, Vec<u8>)>,
+}
+
+impl LwwMap {
+    /// Creates an empty `LwwMap`.
+    pub fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the number of keys currently stored in this map.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the map has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Sets `key` to `value` with logical/wall `timestamp` and `actor_id`.
+    ///
+    /// Wins if `(timestamp, actor_id)` is strictly greater than the existing entry
+    /// (with deterministic tie-breaking by `actor_id`, and by value bytes if both
+    /// `timestamp` and `actor_id` are identical). Returns `true` if the map changed.
+    pub fn set(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<Vec<u8>>,
+        timestamp: u64,
+        actor_id: u64,
+    ) -> bool {
+        let key = key.into();
+        let value = value.into();
+        if let Some((cur_ts, cur_actor, cur_val)) = self.entries.get(&key) {
+            let incoming_ord = (timestamp, actor_id, value.as_slice());
+            let current_ord = (*cur_ts, *cur_actor, cur_val.as_slice());
+            if incoming_ord <= current_ord {
+                return false;
+            }
+        }
+        self.entries.insert(key, (timestamp, actor_id, value));
+        true
+    }
+
+    /// Returns the current value bytes for `key`, if present.
+    pub fn get(&self, key: &str) -> Option<&[u8]> {
+        self.entries.get(key).map(|(_, _, v)| v.as_slice())
+    }
+
+    /// Returns `(timestamp, actor_id, value)` for `key`, if present.
+    pub fn get_entry(&self, key: &str) -> Option<(u64, u64, &[u8])> {
+        self.entries
+            .get(key)
+            .map(|(ts, actor, v)| (*ts, *actor, v.as_slice()))
+    }
+
+    /// Returns the maximum timestamp across all entries, or `0` if empty.
+    pub fn max_timestamp(&self) -> u64 {
+        self.entries
+            .values()
+            .map(|(ts, _, _)| *ts)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Iterates over `(key, timestamp, actor_id, value)` in sorted key order.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, u64, u64, &[u8])> {
+        self.entries
+            .iter()
+            .map(|(k, (ts, actor, v))| (k.as_str(), *ts, *actor, v.as_slice()))
+    }
+
+    /// Merges `other` into `self` using deterministic LWW conflict resolution.
+    ///
+    /// Returns the number of keys that were inserted or updated in `self`.
+    pub fn merge(&mut self, other: &LwwMap) -> usize {
+        let mut updated = 0;
+        for (key, (ts, actor, val)) in &other.entries {
+            if self.set(key.clone(), val.clone(), *ts, *actor) {
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// Encodes the map into a compact little-endian binary wire frame (`"SXLW"`).
+    ///
+    /// Entries are emitted in sorted key order, so identical states produce
+    /// byte-for-byte identical binary frames with zero JSON overhead.
+    pub fn encode_binary(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&LWW_MAP_MAGIC.to_le_bytes());
+        buf.push(LWW_MAP_VERSION);
+        write_u32(&mut buf, self.entries.len() as u32);
+        for (key, (ts, actor, val)) in &self.entries {
+            write_bytes(&mut buf, key.as_bytes());
+            write_u64(&mut buf, *ts);
+            write_u64(&mut buf, *actor);
+            write_bytes(&mut buf, val);
+        }
+        buf
+    }
+
+    /// Decodes a compact binary `LwwMap` wire frame (`"SXLW"`).
+    ///
+    /// Returns `None` if the magic, version, UTF-8 keys, lengths, or bounds are invalid
+    /// or if trailing bytes remain.
+    pub fn decode_binary(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(bytes);
+        if r.read_u32().ok()? != LWW_MAP_MAGIC {
+            return None;
+        }
+        if r.read_u8().ok()? != LWW_MAP_VERSION {
+            return None;
+        }
+        let count = r.read_u32().ok()? as usize;
+        let mut map = Self::new();
+        for _ in 0..count {
+            let key = r.read_string().ok()?;
+            let ts = r.read_u64().ok()?;
+            let actor = r.read_u64().ok()?;
+            let val = r.read_bytes().ok()?.to_vec();
+            map.set(key, val, ts, actor);
+        }
+        if r.remaining() != 0 {
+            return None;
+        }
+        Some(map)
+    }
+
+    /// Computes a deterministic BLAKE3-256 state digest over all sorted entries
+    /// for instant O(1) sync equality checks between peers.
+    pub fn state_digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"sxp-crdt:lww-map:v1");
+        hasher.update(&(self.entries.len() as u32).to_le_bytes());
+        for (key, (ts, actor, val)) in &self.entries {
+            hasher.update(&(key.len() as u32).to_le_bytes());
+            hasher.update(key.as_bytes());
+            hasher.update(&ts.to_le_bytes());
+            hasher.update(&actor.to_le_bytes());
+            hasher.update(&(val.len() as u32).to_le_bytes());
+            hasher.update(val);
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Formats the map as clean human-readable `key=value` lines in sorted key order.
+    pub fn format_summary(&self) -> String {
+        let mut out = String::new();
+        for (idx, (key, (_, _, val))) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&String::from_utf8_lossy(val));
+        }
+        out
     }
 }
 
@@ -943,5 +1125,108 @@ mod tests {
 
         // At t=200 with ttl=30: everyone expired
         assert!(presence.active(200, 30).is_empty());
+    }
+
+    #[test]
+    fn lww_map_commutativity_associativity_idempotency_and_digest() {
+        let mut a = LwwMap::new();
+        a.set("title", b"Alpha Board", 10, 1);
+        a.set("shared", b"from-alpha", 20, 100);
+        a.set("only_a", b"1", 5, 1);
+
+        let mut b = LwwMap::new();
+        b.set("title", b"Beta Board", 10, 2); // Same timestamp (10), higher actor_id (2 > 1) -> wins
+        b.set("shared", b"from-beta", 15, 999); // Lower timestamp (15 < 20) -> loses despite higher actor_id
+        b.set("only_b", b"2", 7, 2);
+
+        let mut c = LwwMap::new();
+        c.set("only_c", b"3", 9, 3);
+        c.set("shared", b"from-gamma", 20, 200); // Same timestamp (20), higher actor_id (200 > 100) -> wins
+
+        // Commutativity: merge(a, b) == merge(b, a)
+        let mut ab = a.clone();
+        let ab_updates = ab.merge(&b);
+        assert_eq!(ab_updates, 2); // title + only_b updated
+
+        let mut ba = b.clone();
+        let ba_updates = ba.merge(&a);
+        assert_eq!(ba_updates, 2); // shared + only_a updated
+
+        assert_eq!(ab, ba);
+        assert_eq!(ab.state_digest(), ba.state_digest());
+        assert_eq!(ab.get("title"), Some(b"Beta Board".as_slice()));
+        assert_eq!(ab.get("shared"), Some(b"from-alpha".as_slice()));
+
+        // Idempotency: merging again produces 0 updates and identical digest
+        let digest_before = ab.state_digest();
+        assert_eq!(ab.merge(&b), 0);
+        assert_eq!(ab.merge(&a), 0);
+        assert_eq!(ab.state_digest(), digest_before);
+
+        // Associativity: merge(merge(a, b), c) == merge(a, merge(b, c))
+        let mut ab_c = ab.clone();
+        ab_c.merge(&c);
+
+        let mut bc = b.clone();
+        bc.merge(&c);
+        let mut a_bc = a.clone();
+        a_bc.merge(&bc);
+
+        assert_eq!(ab_c, a_bc);
+        assert_eq!(ab_c.state_digest(), a_bc.state_digest());
+        assert_eq!(ab_c.get("shared"), Some(b"from-gamma".as_slice()));
+        assert_eq!(ab_c.len(), 5);
+    }
+
+    #[test]
+    fn lww_map_binary_roundtrip_summary_and_corruption_rejection() {
+        let mut map = LwwMap::new();
+        assert!(map.is_empty());
+        assert_eq!(map.format_summary(), "");
+
+        assert!(map.set("status", b"online", 100, 42));
+        assert!(map.set("author", b"alice", 101, 42));
+        assert!(!map.set("status", b"stale", 99, 999)); // Older timestamp rejected
+        assert!(!map.set("status", b"online", 100, 42)); // Duplicate rejected
+
+        // Sorted key=value summary
+        assert_eq!(map.format_summary(), "author=alice\nstatus=online");
+
+        // Binary roundtrip
+        let wire = map.encode_binary();
+        assert_eq!(&wire[0..4], b"SXLW");
+        let decoded = LwwMap::decode_binary(&wire).expect("valid LwwMap binary must decode");
+        assert_eq!(decoded, map);
+        assert_eq!(decoded.state_digest(), map.state_digest());
+        assert_eq!(decoded.encode_binary(), wire);
+
+        // Plain UTF-8 "key=value" must NOT decode as binary LwwMap
+        assert!(LwwMap::decode_binary(b"status=online").is_none());
+
+        // Bad magic
+        let mut bad_magic = wire.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(LwwMap::decode_binary(&bad_magic).is_none());
+
+        // Bad version
+        let mut bad_ver = wire.clone();
+        bad_ver[4] = 99;
+        assert!(LwwMap::decode_binary(&bad_ver).is_none());
+
+        // Truncated
+        assert!(LwwMap::decode_binary(&wire[..wire.len() - 1]).is_none());
+        assert!(LwwMap::decode_binary(&wire[..3]).is_none());
+
+        // Trailing bytes
+        let mut trailing = wire.clone();
+        trailing.push(0x00);
+        assert!(LwwMap::decode_binary(&trailing).is_none());
+
+        // Invalid UTF-8 key
+        let mut bad_utf8 = wire.clone();
+        // 4 (magic) + 1 (ver) + 4 (count) + 4 (key_len=6) -> key bytes at 13..19
+        bad_utf8[13] = 0xFF;
+        bad_utf8[14] = 0xFE;
+        assert!(LwwMap::decode_binary(&bad_utf8).is_none());
     }
 }
