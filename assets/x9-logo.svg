@@ -1,28 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="X9 Protocol Sigil">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="X9 Protocol Sigil — Daylight Alabaster">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#24242a" />
-      <stop offset="100%" stop-color="#131316" />
-    </linearGradient>
-    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#4d8dff" stop-opacity="0.75" />
-      <stop offset="100%" stop-color="#2d7aff" stop-opacity="0.25" />
-    </linearGradient>
-    <linearGradient id="platinum" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#f3f4f8" />
-      <stop offset="55%" stop-color="#b8bcc6" />
-      <stop offset="100%" stop-color="#767a84" />
+    <linearGradient id="obsidian" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#18191e" />
+      <stop offset="100%" stop-color="#0b0c0f" />
     </linearGradient>
     <linearGradient id="kintsugi" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#f6d591" />
-      <stop offset="100%" stop-color="#c9933b" />
+      <stop offset="0%" stop-color="#f0ca7d" />
+      <stop offset="100%" stop-color="#c68f34" />
     </linearGradient>
   </defs>
 
-  <!-- Obsidian Glass Squircle -->
-  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bg)" stroke="url(#rim)" stroke-width="5" />
+  <!-- Pure-White Daylight Squircle -->
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="#ffffff" stroke="#474d59" stroke-width="5" />
 
-  <!-- Circular 9 Loop + Sweeping Tail -->
+  <!-- Deep Obsidian Circular 9 Loop + Sweeping Tail -->
   <path
     d="M 256 96
        C 186 96 132 148 132 214
@@ -38,22 +29,22 @@
        C 320 250 292 278 254 278
        C 216 278 188 250 188 214
        C 188 176 216 148 254 148 Z"
-    fill="url(#platinum)"
+    fill="url(#obsidian)"
     fill-rule="evenodd"
   />
 
   <!-- Crossed Tapered X Blade -->
   <path
     d="M 186 332 L 260 398 L 328 446 L 296 446 L 246 408 L 186 346 Z"
-    fill="url(#platinum)"
+    fill="url(#obsidian)"
   />
 
-  <!-- Kintsugi Gold Hairline Seam -->
+  <!-- Warm Kintsugi Gold Hairline Seam -->
   <path
     d="M 322 258 C 314 316 286 364 248 400 L 204 438"
     fill="none"
     stroke="url(#kintsugi)"
-    stroke-width="4.5"
+    stroke-width="5"
     stroke-linecap="round"
   />
 </svg>
