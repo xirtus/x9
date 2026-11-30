@@ -3337,7 +3337,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("============================================================");
-    println!("  lugosid :: Lugosi SXP Node Daemon");
+    println!("  x9d :: X9 Protocol Mesh Daemon");
     println!("  URI         : xp://{node_name}");
     println!("  Apps        : xp://local/metaspace/xirtus");
     println!("                xp://local/drive");

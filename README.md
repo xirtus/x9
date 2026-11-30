@@ -2,11 +2,17 @@
   <img src="./assets/x9-logo-daylight.jpg" alt="X9 Protocol Logo" width="760" />
 </p>
 
+<p align="center">
+  <a href="https://github.com/xirtus/x9/actions/workflows/ci.yml">
+    <img src="https://github.com/xirtus/x9/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
+</p>
+
 # X9 Protocol
 
 **The Zero-Copy, Capability-Native Successor to HTTP, Gopher & IPFS.**
 
-X9 (wire protocol **SXP**) unifies Plan 9 synthetic-file namespaces, Gopher's declarative UI simplicity, BitTorrent/IPFS content-addressed swarms, and WireGuard/Noise transport security into a single binary protocol—paired with **Kintsugi**, a Post-Apple Liquid Glass mesh browser.
+X9 (wire protocol **SXP**) unifies Plan 9 synthetic-file namespaces, Gopher's declarative UI simplicity, BitTorrent/IPFS content-addressed swarms, and WireGuard/Noise transport security into a single binary protocol—paired with **[Kintsugi](https://github.com/xirtus/kintsugi)**, a Post-Apple Liquid Glass mesh browser.
 
 Designed from the ground up to run both as a `#![no_std]` microkernel protocol (for SexOS PKU/PDX zero-copy ring handoff) and across macOS/Linux user-space nodes over a single encrypted UDP socket.
 
@@ -89,10 +95,10 @@ The workspace comprises **13 Rust crates** (with a `#![no_std]` microkernel-read
 ### Daemons, CLI, Benchmarks & Browser
 | Component | Purpose |
 | :--- | :--- |
-| `crates/lugosid` | Reference X9 mesh daemon with UDP Noise transport, LAN gossip discovery, `SXUI` + WASM serving, and local HTTP/WS bridge (`:7980`). |
-| `crates/sxp-cli` | Command-line client (`sxp`) for namespace navigation, streaming, swarm transfers, peer gossip, and capability minting. |
+| `crates/lugosid` | Reference X9 mesh daemon (`x9d`, alias `lugosid`) with UDP Noise transport, LAN gossip discovery, `SXUI` + WASM serving, and local HTTP/WS bridge (`:7980`). |
+| `crates/sxp-cli` | Command-line client (`x9`, alias `sxp`) for interactive shell sessions, RTT ping probes, namespace navigation, streaming, swarm transfers, peer gossip, and capability minting. |
 | `crates/sxp-bench` | Reproducible release-mode benchmark suite comparing X9/SXP against plaintext HTTP/1.1. |
-| `kintsugi/` | **Kintsugi** — Post-Apple Liquid Glass + Logic Noir native X9 mesh browser. See [kintsugi/README.md](./kintsugi/README.md). |
+| `kintsugi/` | **[Kintsugi](https://github.com/xirtus/kintsugi)** — Post-Apple Liquid Glass + Logic Noir native X9 mesh browser. See [kintsugi/README.md](./kintsugi/README.md). |
 
 Protocol specification (RFC v1.0): [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
@@ -106,27 +112,32 @@ cargo test --workspace
 cargo run --release -p sxp-bench
 ```
 
-### 2. Boot an X9 Node
+### 2. Boot an X9 Node (`x9d`)
 ```bash
-cargo run -p lugosid -- --name local --http-bridge 127.0.0.1:7980
+cargo run --bin x9d -- --name local --http-bridge 127.0.0.1:7980
+# (legacy alias `lugosid` is also built for backwards compatibility)
 ```
+Copy the `Noise PubKey` printed in the startup banner (`PUBKEY=<64-hex>`).
 
-### 3. Explore via `sxp` CLI
+### 3. Explore via `x9` CLI
 ```bash
+# Measure encrypted Noise_IK UDP RTT (pipelined Walk+Stat+Clunk)
+cargo run --bin x9 -- ping 127.0.0.1:7978 "$PUBKEY" --count 10
+
+# Open a persistent interactive Plan 9 / X9 shell (ls, cd, pwd, cat, stat, write, peers, gossip, ping)
+cargo run --bin x9 -- shell 127.0.0.1:7978 "$PUBKEY"
+
 # Navigate synthetic namespaces & streams
-cargo run -p sxp-cli -- ls x9://local/
-cargo run -p sxp-cli -- cat live://local/telemetry/summary
-cargo run -p sxp-cli -- stat x9://local/ui/index
-cargo run -p sxp-cli -- watch live://local/telemetry/summary
+cargo run --bin x9 -- ls 127.0.0.1:7978 "$PUBKEY"
+cargo run --bin x9 -- stat 127.0.0.1:7978 "$PUBKEY" /ui/index
+cargo run --bin x9 -- watch 127.0.0.1:7978 "$PUBKEY" /telemetry/summary
 
-# Content-addressed BLAKE3 swarm blobs
-cargo run -p sxp-cli -- push ./README.md
-cargo run -p sxp-cli -- get --resume hash://blake3:<digest> -o ./out.md
+# Content-addressed BLAKE3 swarm blobs (upload & resumable download)
+cargo run --bin x9 -- push 127.0.0.1:7978 "$PUBKEY" ./README.md
+cargo run --bin x9 -- get 127.0.0.1:7978 "$PUBKEY" hash://blake3:<digest> --out ./out.md --resume
 
-# Mesh discovery & attenuated Ed25519 capabilities
-cargo run -p sxp-cli -- peers
-cargo run -p sxp-cli -- gossip
-cargo run -p sxp-cli -- cap mint --path /telemetry --rights read
+# Cryptographically verified peer gossip table
+cargo run --bin x9 -- gossip 127.0.0.1:7978 "$PUBKEY"
 ```
 
 ### 4. Launch Kintsugi Browser
@@ -135,7 +146,7 @@ cd kintsugi
 npm install
 npm run dev
 ```
-Open `http://localhost:5173` while `lugosid` is running on `127.0.0.1:7980`.
+Open `http://localhost:5173` while `x9d` is running on `127.0.0.1:7980`, or visit the standalone [Kintsugi repository](https://github.com/xirtus/kintsugi).
 
 ---
 
@@ -143,7 +154,7 @@ Open `http://localhost:5173` while `lugosid` is running on `127.0.0.1:7980`.
 
 - [Protocol Specification (RFC v1.0)](./docs/ARCHITECTURE.md)
 - [X9 vs. HTTP/1.1 Benchmarks](./docs/BENCHMARKS.md)
-- [Kintsugi Mesh Browser](./kintsugi/README.md)
+- [Kintsugi Mesh Browser](https://github.com/xirtus/kintsugi) ([local README](./kintsugi/README.md))
 
 ## License
 

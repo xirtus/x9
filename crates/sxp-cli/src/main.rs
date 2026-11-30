@@ -1,11 +1,11 @@
-//! `sxp` — Native SXP command-line client (replaces `curl`, `9p`, and `ipfs`).
+//! `x9` (`sxp`) — Native X9/SXP command-line client (replaces `curl`, `9p`, and `ipfs`).
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
@@ -27,9 +27,9 @@ const MAX_DECOMP_BUF: usize = 256 * 1024;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "sxp",
+    name = "x9",
     version,
-    about = "SXP (9X) native CLI — replaces curl, 9p, and ipfs over encrypted UDP+Noise_IK"
+    about = "X9 (SXP) native CLI — replaces curl, 9p, and ipfs over encrypted UDP+Noise_IK"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,6 +38,23 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Measure encrypted UDP+Noise_IK RTT via pipelined Walk(/telemetry/uptime)+Stat+Clunk probes
+    Ping {
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
+        /// Number of probes to send
+        #[arg(long, default_value_t = 10)]
+        count: u32,
+    },
+    /// Open an interactive Plan 9 / X9 shell over one persistent encrypted Noise_IK UDP session
+    Shell {
+        /// Remote node UDP address (e.g. 127.0.0.1:7978)
+        addr: String,
+        /// Remote node Noise_IK static public key (64 hex chars)
+        pubkey_hex: String,
+    },
     /// List namespace paths on a remote SXP node over encrypted UDP+Noise_IK
     Ls {
         /// Remote node UDP address (e.g. 127.0.0.1:7978)
@@ -532,11 +549,397 @@ fn load_existing_chunks(out_path: &Path, digest: &[u8; 32]) -> Vec<(u32, Vec<u8>
         .collect()
 }
 
+async fn walk_write_clunk(
+    client: &SxpUdpClient,
+    seq: u64,
+    path: &str,
+    data: &[u8],
+) -> Result<u32, Box<dyn std::error::Error>> {
+    let mut req_buf = vec![0u8; 256 + path.len() + data.len()];
+    let mut w = FrameWriter::new(&mut req_buf, 1, seq, 0, 0).map_err(wire_err)?;
+
+    let mut walk_buf = vec![0u8; 4 + path.len()];
+    let walk_len = WalkReq { new_fid: 1, path }
+        .encode(&mut walk_buf)
+        .map_err(wire_err)?;
+
+    w.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+        .map_err(wire_err)?
+        .push_op(Opcode::Write, 1, Status::Ok, data)
+        .map_err(wire_err)?
+        .push_op(Opcode::Clunk, 1, Status::Ok, &[])
+        .map_err(wire_err)?;
+    let req_len = w.finish().map_err(wire_err)?;
+
+    let resp_bytes = send_frame_decompressed(client, &req_buf[..req_len]).await?;
+    let view = FrameView::parse_and_validate(&resp_bytes).map_err(wire_err)?;
+    let ops: Vec<_> = view.ops().collect();
+    if ops.len() < 2 {
+        return Err("incomplete compound write response".into());
+    }
+    let walk_status = Status::from_u16(ops[0].header.status);
+    if walk_status != Status::Ok {
+        return Err(format!("walk '{path}' failed: {walk_status:?}").into());
+    }
+    let write_status = Status::from_u16(ops[1].header.status);
+    if write_status != Status::Ok {
+        return Err(format!("write '{path}' failed: {write_status:?}").into());
+    }
+    if ops[1].body.len() == 4 {
+        Ok(u32::from_le_bytes([
+            ops[1].body[0],
+            ops[1].body[1],
+            ops[1].body[2],
+            ops[1].body[3],
+        ]))
+    } else {
+        Ok(data.len() as u32)
+    }
+}
+
+fn resolve_shell_path(cwd: &str, arg: &str) -> String {
+    let trimmed = arg.trim();
+    let combined = if trimmed.is_empty() {
+        cwd.to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else if cwd == "/" || cwd.is_empty() {
+        format!("/{trimmed}")
+    } else {
+        format!("{}/{trimmed}", cwd.trim_end_matches('/'))
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            part => stack.push(part),
+        }
+    }
+
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RttStats {
+    min_us: f64,
+    p50_us: f64,
+    avg_us: f64,
+    p99_us: f64,
+    max_us: f64,
+}
+
+fn compute_rtt_stats(samples_us: &[f64]) -> Option<RttStats> {
+    if samples_us.is_empty() {
+        return None;
+    }
+    let mut sorted = samples_us.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    let sum: f64 = sorted.iter().sum();
+    let p50_idx = (n - 1) / 2;
+    let p99_idx = (((n as f64) * 0.99).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    Some(RttStats {
+        min_us: sorted[0],
+        p50_us: sorted[p50_idx],
+        avg_us: sum / (n as f64),
+        p99_us: sorted[p99_idx],
+        max_us: sorted[n - 1],
+    })
+}
+
+fn print_stat(path: &str, stat: &NodeStat) {
+    let mime = MimeType::from_u16(stat.mime).as_str();
+    let mode_str = format_node_mode(stat.mode);
+    let etag_hex = encode_hex(&stat.etag);
+    println!("path:  {path}");
+    println!("size:  {}", stat.size);
+    println!("mime:  {mime}");
+    println!("mode:  {mode_str} (0x{:04x})", stat.mode);
+    println!("mtime: {}", stat.mtime);
+    println!("etag:  blake3:{etag_hex}");
+}
+
+fn print_gossip(bytes: &[u8]) {
+    let entries = decode_and_verify_peer_table(bytes, now_unix_secs(), DEFAULT_MAX_SKEW_SECS);
+    if entries.is_empty() {
+        println!("(no verified gossip peers)");
+    } else {
+        println!(
+            "{:<20} {:<24} {:<64} {}",
+            "NAME", "ADDR", "NODE_ID", "NOISE_PUBKEY"
+        );
+        for entry in entries {
+            println!(
+                "{:<20} {:<24} {:<64} {}",
+                entry.beacon.name,
+                entry.addr,
+                encode_hex(&entry.beacon.node_id),
+                encode_hex(&entry.beacon.noise_pubkey),
+            );
+        }
+    }
+}
+
+async fn run_ping(
+    client: &SxpUdpClient,
+    seq: &mut u64,
+    count: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let total = count.max(1);
+    let mut samples_us = Vec::with_capacity(total as usize);
+
+    for i in 1..=total {
+        let cur_seq = *seq;
+        *seq += 1;
+        let t0 = Instant::now();
+        let stat = walk_stat_clunk(client, cur_seq, "/telemetry/uptime").await?;
+        let rtt_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        samples_us.push(rtt_us);
+        println!(
+            "probe {i}/{total}: /telemetry/uptime size={}B rtt={rtt_us:.1} µs",
+            stat.size
+        );
+    }
+
+    if let Some(stats) = compute_rtt_stats(&samples_us) {
+        println!(
+            "--- x9 ping summary ({total} probes) ---\n\
+             rtt min/p50/avg/p99/max = {:.1} / {:.1} / {:.1} / {:.1} / {:.1} µs | SRTT = {:.3} ms",
+            stats.min_us,
+            stats.p50_us,
+            stats.avg_us,
+            stats.p99_us,
+            stats.max_us,
+            client.srtt_ms()
+        );
+    }
+
+    Ok(())
+}
+
+fn print_shell_help() {
+    println!("X9 Interactive Shell Commands:");
+    println!("  ls [path]             List namespace entries (filtered by path/cwd)");
+    println!("  cd <path>             Change working namespace directory");
+    println!("  pwd                   Print current namespace directory");
+    println!("  cat <path>            Read a synthetic file");
+    println!("  stat <path>           Inspect synthetic node metadata");
+    println!("  write <path> <text>   Write text to a writable synthetic file");
+    println!("  peers                 List mounted remote peers (/net/peers)");
+    println!("  gossip                Verify and display signed peer gossip table (/net/gossip)");
+    println!("  ping [count]          Send pipelined Noise_IK RTT probes (default: 10)");
+    println!("  help                  Show this help");
+    println!("  exit | quit           Close the session");
+}
+
+async fn run_shell(
+    client: &SxpUdpClient,
+    addr: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("Connected to {addr} via encrypted UDP+Noise_IK. Type 'help' for commands, 'exit' to quit.");
+    let mut cwd = "/".to_string();
+    let mut seq: u64 = 1;
+
+    let stdin = io::stdin();
+    let mut line = String::new();
+
+    loop {
+        print!("x9:{cwd} > ");
+        io::stdout().flush()?;
+
+        line.clear();
+        let n = stdin.lock().read_line(&mut line)?;
+        if n == 0 {
+            println!();
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let (cmd, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((c, r)) => (c, r.trim_start()),
+            None => (trimmed, ""),
+        };
+
+        match cmd {
+            "exit" | "quit" => break,
+            "help" | "?" => print_shell_help(),
+            "pwd" => println!("{cwd}"),
+            "cd" => {
+                if rest.is_empty() {
+                    cwd = "/".to_string();
+                } else {
+                    let arg = rest.split_whitespace().next().unwrap_or("/");
+                    cwd = resolve_shell_path(&cwd, arg);
+                }
+            }
+            "ls" => {
+                let target = if rest.is_empty() {
+                    cwd.clone()
+                } else {
+                    let arg = rest.split_whitespace().next().unwrap_or("");
+                    resolve_shell_path(&cwd, arg)
+                };
+                let cur_seq = seq;
+                seq += 1;
+                match walk_read_clunk(client, cur_seq, "/_ls").await {
+                    Ok(bytes) => {
+                        let listing = String::from_utf8_lossy(&bytes);
+                        let prefix = if target == "/" {
+                            String::new()
+                        } else {
+                            format!("{target}/")
+                        };
+                        let mut matched = 0usize;
+                        for entry in listing.lines() {
+                            let e = entry.trim();
+                            if e.is_empty() {
+                                continue;
+                            }
+                            if target == "/" || e == target || e.starts_with(&prefix) {
+                                println!("{e}");
+                                matched += 1;
+                            }
+                        }
+                        if matched == 0 {
+                            println!("(no entries matching {target})");
+                        }
+                    }
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            "cat" => {
+                if rest.is_empty() {
+                    eprintln!("usage: cat <path>");
+                    continue;
+                }
+                let arg = rest.split_whitespace().next().unwrap_or("");
+                let target = resolve_shell_path(&cwd, arg);
+                let cur_seq = seq;
+                seq += 1;
+                match walk_read_clunk(client, cur_seq, &target).await {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        if text.ends_with('\n') {
+                            print!("{text}");
+                        } else {
+                            println!("{text}");
+                        }
+                    }
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            "stat" => {
+                let arg = rest.split_whitespace().next().unwrap_or("");
+                if arg.is_empty() {
+                    eprintln!("usage: stat <path>");
+                    continue;
+                }
+                let target = resolve_shell_path(&cwd, arg);
+                let cur_seq = seq;
+                seq += 1;
+                match walk_stat_clunk(client, cur_seq, &target).await {
+                    Ok(stat) => print_stat(&target, &stat),
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            "write" => {
+                let Some((path_arg, text)) = rest.split_once(char::is_whitespace) else {
+                    eprintln!("usage: write <path> <text>");
+                    continue;
+                };
+                let target = resolve_shell_path(&cwd, path_arg);
+                let payload = text.trim_start();
+                let cur_seq = seq;
+                seq += 1;
+                match walk_write_clunk(client, cur_seq, &target, payload.as_bytes()).await {
+                    Ok(written) => println!("wrote {written} bytes to {target}"),
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            "peers" => {
+                let cur_seq = seq;
+                seq += 1;
+                match walk_read_clunk(client, cur_seq, "/net/peers").await {
+                    Ok(bytes) => {
+                        let listing = String::from_utf8_lossy(&bytes);
+                        let trimmed_peers = listing.trim();
+                        if trimmed_peers.is_empty() {
+                            println!("(no peers mounted)");
+                        } else {
+                            println!("{trimmed_peers}");
+                        }
+                    }
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            "gossip" => {
+                let cur_seq = seq;
+                seq += 1;
+                match walk_read_clunk(client, cur_seq, "/net/gossip").await {
+                    Ok(bytes) => print_gossip(&bytes),
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            "ping" => {
+                let count = if rest.is_empty() {
+                    10
+                } else {
+                    match rest.split_whitespace().next().unwrap_or("10").parse::<u32>() {
+                        Ok(c) => c,
+                        Err(_) => {
+                            eprintln!("usage: ping [count]");
+                            continue;
+                        }
+                    }
+                };
+                if let Err(e) = run_ping(client, &mut seq, count).await {
+                    eprintln!("error: {e}");
+                }
+            }
+            other => {
+                eprintln!("unknown command '{other}' (type 'help' for available commands)");
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Ping {
+            addr,
+            pubkey_hex,
+            count,
+        } => {
+            let socket_addr: SocketAddr = addr.parse()?;
+            let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+            let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+            let mut seq = 1u64;
+            run_ping(&client, &mut seq, count).await?;
+        }
+        Commands::Shell { addr, pubkey_hex } => {
+            let socket_addr: SocketAddr = addr.parse()?;
+            let pubkey = parse_pubkey_hex(&pubkey_hex)?;
+            let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+            run_shell(&client, &addr).await?;
+        }
         Commands::Ls { addr, pubkey_hex } => {
             let socket_addr: SocketAddr = addr.parse()?;
             let pubkey = parse_pubkey_hex(&pubkey_hex)?;
@@ -569,15 +972,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let pubkey = parse_pubkey_hex(&pubkey_hex)?;
             let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
             let stat = walk_stat_clunk(&client, 1, &path).await?;
-            let mime = MimeType::from_u16(stat.mime).as_str();
-            let mode_str = format_node_mode(stat.mode);
-            let etag_hex = encode_hex(&stat.etag);
-            println!("path:  {path}");
-            println!("size:  {}", stat.size);
-            println!("mime:  {mime}");
-            println!("mode:  {mode_str} (0x{:04x})", stat.mode);
-            println!("mtime: {}", stat.mtime);
-            println!("etag:  blake3:{etag_hex}");
+            print_stat(&path, &stat);
         }
         Commands::Peers { addr, pubkey_hex } => {
             let socket_addr: SocketAddr = addr.parse()?;
@@ -597,25 +992,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let pubkey = parse_pubkey_hex(&pubkey_hex)?;
             let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
             let bytes = walk_read_clunk(&client, 1, "/net/gossip").await?;
-            let entries =
-                decode_and_verify_peer_table(&bytes, now_unix_secs(), DEFAULT_MAX_SKEW_SECS);
-            if entries.is_empty() {
-                println!("(no verified gossip peers)");
-            } else {
-                println!(
-                    "{:<20} {:<24} {:<64} {}",
-                    "NAME", "ADDR", "NODE_ID", "NOISE_PUBKEY"
-                );
-                for entry in entries {
-                    println!(
-                        "{:<20} {:<24} {:<64} {}",
-                        entry.beacon.name,
-                        entry.addr,
-                        encode_hex(&entry.beacon.node_id),
-                        encode_hex(&entry.beacon.noise_pubkey),
-                    );
-                }
-            }
+            print_gossip(&bytes);
         }
         Commands::Put { file, data_dir } => {
             let data = fs::read(&file)?;
@@ -1188,5 +1565,81 @@ mod tests {
         assert_eq!(all_chunks[2].1.len(), 20_000);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_parses_ping_and_shell_subcommands() {
+        let ping_def = Cli::try_parse_from([
+            "x9",
+            "ping",
+            "127.0.0.1:7978",
+            &"aa".repeat(32),
+        ])
+        .unwrap();
+        match ping_def.command {
+            Commands::Ping {
+                addr,
+                pubkey_hex,
+                count,
+            } => {
+                assert_eq!(addr, "127.0.0.1:7978");
+                assert_eq!(pubkey_hex, "aa".repeat(32));
+                assert_eq!(count, 10);
+            }
+            other => panic!("expected Ping, got {other:?}"),
+        }
+
+        let ping_custom = Cli::try_parse_from([
+            "sxp",
+            "ping",
+            "127.0.0.1:7978",
+            &"bb".repeat(32),
+            "--count",
+            "25",
+        ])
+        .unwrap();
+        match ping_custom.command {
+            Commands::Ping { count, .. } => assert_eq!(count, 25),
+            other => panic!("expected Ping, got {other:?}"),
+        }
+
+        let shell_cmd = Cli::try_parse_from([
+            "x9",
+            "shell",
+            "127.0.0.1:7978",
+            &"cc".repeat(32),
+        ])
+        .unwrap();
+        match shell_cmd.command {
+            Commands::Shell { addr, pubkey_hex } => {
+                assert_eq!(addr, "127.0.0.1:7978");
+                assert_eq!(pubkey_hex, "cc".repeat(32));
+            }
+            other => panic!("expected Shell, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_shell_path_handles_relative_absolute_and_dot_segments() {
+        assert_eq!(resolve_shell_path("/", ""), "/");
+        assert_eq!(resolve_shell_path("/", "telemetry"), "/telemetry");
+        assert_eq!(resolve_shell_path("/telemetry", "uptime"), "/telemetry/uptime");
+        assert_eq!(resolve_shell_path("/telemetry", ".."), "/");
+        assert_eq!(resolve_shell_path("/telemetry", "../../.."), "/");
+        assert_eq!(resolve_shell_path("/telemetry/gpu", "../uptime"), "/telemetry/uptime");
+        assert_eq!(resolve_shell_path("/telemetry", "/ui/index"), "/ui/index");
+        assert_eq!(resolve_shell_path("/telemetry/", "./summary/"), "/telemetry/summary");
+        assert_eq!(resolve_shell_path("/", "//net//peers/./../gossip//"), "/net/gossip");
+    }
+
+    #[test]
+    fn compute_rtt_stats_summarizes_percentiles() {
+        assert!(compute_rtt_stats(&[]).is_none());
+        let stats = compute_rtt_stats(&[50.0, 10.0, 30.0, 20.0, 40.0]).unwrap();
+        assert_eq!(stats.min_us, 10.0);
+        assert_eq!(stats.p50_us, 30.0);
+        assert_eq!(stats.avg_us, 30.0);
+        assert_eq!(stats.p99_us, 50.0);
+        assert_eq!(stats.max_us, 50.0);
     }
 }

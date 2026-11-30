@@ -6,6 +6,10 @@ license.workspace = true
 description = "Lugosi SXP node daemon with encrypted UDP+Noise_IK transport and binary WebSocket gateway"
 
 [[bin]]
+name = "x9d"
+path = "src/main.rs"
+
+[[bin]]
 name = "lugosid"
 path = "src/main.rs"
 

@@ -6,6 +6,10 @@ license.workspace = true
 description = "SXP command-line tool (replaces curl, 9p, and ipfs)"
 
 [[bin]]
+name = "x9"
+path = "src/main.rs"
+
+[[bin]]
 name = "sxp"
 path = "src/main.rs"
 
