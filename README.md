@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/x9-logo.jpg" alt="X9 Protocol Logo" width="760" />
+</p>
+
 # X9 Protocol
 
 **The Zero-Copy, Capability-Native Successor to HTTP, Gopher & IPFS.**
@@ -9,6 +13,10 @@ Designed from the ground up to run both as a `#![no_std]` microkernel protocol (
 ---
 
 ## Why X9?
+
+<p align="center">
+  <img src="./assets/x9-vs-legacy.jpg" alt="Evolution from HTTP, Gopher, and Plan 9 (9P) to X9 Protocol" width="100%" />
+</p>
 
 | Dimension | HTTP/1.1–3 | Gopher | IPFS | **X9 (SXP)** |
 | :--- | :--- | :--- | :--- | :--- |
@@ -53,6 +61,10 @@ Every resource on an X9 mesh uses one of four self-certifying or scoped URI fami
 ---
 
 ## Architecture & Crate Map
+
+<p align="center">
+  <img src="./assets/x9-architecture-map.jpg" alt="X9 Protocol Unified Mesh Architecture Map" width="100%" />
+</p>
 
 The workspace comprises **13 Rust crates** (with a `#![no_std]` microkernel-ready core) plus the **Kintsugi** browser frontend:
 
