@@ -41,13 +41,14 @@ Release-mode head-to-head results from `cargo run --release -p sxp-bench` on App
 
 | Benchmark | X9/SXP (Encrypted UDP + Binary) | HTTP/1.1 (Plaintext TCP) | Delta |
 | :--- | :--- | :--- | :--- |
-| **In-Process Framing** (500k ops, zero-alloc) | **32.02M ops/s** (31.2 ns/op) | 1.68M ops/s (593.7 ns/op) | **19.01× faster** |
+| **In-Process Framing** (500k ops, zero-alloc) | **34.47M ops/s** (29.0 ns/op) | 2.59M ops/s (386.2 ns/op) | **13.31× faster** |
 | **Wire Footprint** (`Walk+Read+Clunk` vs `GET`) | **264 B** raw / **330 B** encrypted | 402 B plaintext | **34.3% smaller** raw (**17.9%** incl. AEAD) |
-| **Live Concurrent** (16 clients, 1,600 reqs) | **97,860 req/s** (1 UDP socket) | 116,640 req/s (16 TCP sockets) | Encrypted single-socket mux, zero HOL blocking |
-| **Conditional Cache Hit** (`NotModified` / `304`) | **22.3 µs** p50 · **224 B** raw (**290 B** enc) | 24.3 µs p50 · 397 B plaintext | **Faster p50**, **27.0% fewer bytes** incl. AEAD |
-| **4 MiB Verified Blob** (BLAKE3-verified) | **345.8 MB/s** (11.57 ms, encrypted UDP) | 1,446.0 MB/s (plaintext loopback) | Saturates 2.5 GbE with per-chunk BLAKE3 + AEAD |
-| **`#![no_std]` LZ Compression** (4,920 B frame) | **10.65×** (462 B) · **6.87 GB/s** decomp | External gzip/brotli | Zero-alloc `[u16; 1024]` stack hash table |
+| **Live Concurrent** (16 clients, 1,600 reqs) | **97,607–112,422 req/s** (1 UDP socket) | 173,663 req/s (16 TCP sockets) | Encrypted single-socket mux + `BufferPool`, zero HOL |
+| **Conditional Cache Hit** (`NotModified` / `304`) | **23.9 µs** p50 · **224 B** raw (**290 B** enc) | 18.5 µs p50 · 397 B plaintext | **27.0% fewer bytes** incl. AEAD, tighter p99 |
+| **4 MiB Verified Blob** (BLAKE3-verified) | **322.4 MB/s** (12.41 ms, batched `HashFetch`) | 1,868.3 MB/s (plaintext loopback) | Saturates 2.5 GbE with per-chunk BLAKE3 + AEAD |
+| **`#![no_std]` LZ Compression** (4,920 B frame) | **10.65×** (462 B) · **6.21 GB/s** decomp | External gzip/brotli | Zero-alloc `[u16; 1024]` stack hash table |
 | **UI + Applet Footprint** (`/ui/index` + WASM) | **1,517 B** (1,006 B `SXUI` + 511 B WASM) | ~180 KiB gzipped minimal SPA | **122× smaller** |
+| **2-Hop Onion Circuit** (`Client → Relay → Exit`) | **230.9–291.9 µs** p50 (up to **4,145 req/s**) | N/A (external Tor/I2P) | Opt-in 2× `Noise_N` layers on same UDP socket |
 
 Full methodology and engineering breakdown: [docs/BENCHMARKS.md](./docs/BENCHMARKS.md).
 
@@ -86,7 +87,7 @@ The workspace comprises **13 Rust crates** (with a `#![no_std]` microkernel-read
 ### Transport, Storage, Compute & Sync
 | Crate | Purpose |
 | :--- | :--- |
-| `crates/sxp-transport` | `Noise_IK_25519_ChaChaPoly_BLAKE2s` multiplexed UDP, 64-bit `ReplayWindow`, Jacobson/Karels SRTT, fragmentation, `STREAM_PUSH`, LAN `PeerBeacon`. |
+| `crates/sxp-transport` | `Noise_IK` multiplexed UDP, `BufferPool`, 64-bit `ReplayWindow`, Jacobson/Karels SRTT, batched `HashFetch`, `STREAM_PUSH`, LAN `PeerBeacon`, Ed25519 STUN (`nat`), opt-in `Noise_N` onion circuits (`onion`). |
 | `crates/sxp-blob` | Content-addressed 64 KiB BLAKE3 chunk store, parallel multi-peer swarm fetch (`fetch_blob_parallel`), resumable downloads. |
 | `crates/sxp-crdt` | Conflict-free replicated state primitives (`LwwMap`, `OrSet`) synchronized over X9 namespaces. |
 | `crates/sxp-wasm` | Capability-sandboxed, fuel-metered `wasmi` runtime for `hash://` WASM applets & shaders. |
@@ -136,8 +137,12 @@ cargo run --bin x9 -- watch 127.0.0.1:7978 "$PUBKEY" /telemetry/summary
 cargo run --bin x9 -- push 127.0.0.1:7978 "$PUBKEY" ./README.md
 cargo run --bin x9 -- get 127.0.0.1:7978 "$PUBKEY" hash://blake3:<digest> --out ./out.md --resume
 
-# Cryptographically verified peer gossip table
+# Cryptographically verified peer gossip table & Ed25519 STUN NAT discovery
 cargo run --bin x9 -- gossip 127.0.0.1:7978 "$PUBKEY"
+cargo run --bin x9 -- stun 127.0.0.1:7978
+
+# Opt-in multi-hop Noise_N onion-routed read (Client -> Relay -> Exit)
+cargo run --bin x9 -- cat 127.0.0.1:7978 "$PUBKEY" /telemetry/summary --hops "$RELAY_ADDR:$RELAY_PUBKEY"
 ```
 
 ### 4. Launch Kintsugi Browser

@@ -14,6 +14,8 @@ use sxp_blob::{format_hash_uri, parse_hash_uri, verify_blob, DiskBlobStore, CHUN
 use sxp_cap::{Blake3Hash, CapToken, NodeId, Rights};
 use sxp_transport::discovery::DEFAULT_MAX_SKEW_SECS;
 use sxp_transport::gossip::decode_and_verify_peer_table;
+use sxp_transport::nat::query_stun;
+use sxp_transport::onion::{send_via_onion, OnionHop};
 use sxp_transport::swarm::{PeerEndpoint, SwarmFetcher};
 use sxp_transport::{
     encode_hex, fetch_blob_parallel, fetch_blob_resumable, parse_pubkey_hex, SxpUdpClient,
@@ -62,6 +64,11 @@ enum Commands {
         /// Remote node Noise_IK static public key (64 hex chars)
         pubkey_hex: String,
     },
+    /// Query a seed node for our observed reflexive public SocketAddr (Ed25519-verified STUN)
+    Stun {
+        /// Seed node UDP address (e.g. 127.0.0.1:7978)
+        seed_addr: String,
+    },
     /// Read a synthetic file via a single pipelined Walk+Read+Clunk encrypted datagram
     Cat {
         /// Remote node UDP address (e.g. 127.0.0.1:7978)
@@ -76,6 +83,9 @@ enum Commands {
         /// Maximum number of bytes to read
         #[arg(long, default_value_t = 65536)]
         len: u32,
+        /// Optional comma-separated onion relay hops in <addr>:<pubkey_hex> format
+        #[arg(long, value_delimiter = ',')]
+        hops: Vec<String>,
     },
     /// Inspect synthetic node metadata (size, mime, mode, mtime, BLAKE3 etag) via Walk+Stat+Clunk
     Stat {
@@ -263,8 +273,7 @@ async fn send_frame_decompressed(
     maybe_decompress_frame(resp)
 }
 
-async fn walk_read_clunk_range(
-    client: &SxpUdpClient,
+fn build_walk_read_clunk_frame(
     seq: u64,
     path: &str,
     offset: u32,
@@ -290,9 +299,15 @@ async fn walk_read_clunk_range(
         .push_op(Opcode::Clunk, 1, Status::Ok, &[])
         .map_err(wire_err)?;
     let req_len = w.finish().map_err(wire_err)?;
+    req_buf.truncate(req_len);
+    Ok(req_buf)
+}
 
-    let resp_bytes = send_frame_decompressed(client, &req_buf[..req_len]).await?;
-    let view = FrameView::parse_and_validate(&resp_bytes).map_err(wire_err)?;
+fn parse_walk_read_clunk_response(
+    path: &str,
+    resp_bytes: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let view = FrameView::parse_and_validate(resp_bytes).map_err(wire_err)?;
     let ops: Vec<_> = view.ops().collect();
     if ops.len() < 2 {
         return Err("incomplete compound response".into());
@@ -306,6 +321,31 @@ async fn walk_read_clunk_range(
         return Err(format!("read '{path}' failed: {read_status:?}").into());
     }
     Ok(ops[1].body.to_vec())
+}
+
+async fn walk_read_clunk_range(
+    client: &SxpUdpClient,
+    seq: u64,
+    path: &str,
+    offset: u32,
+    max_len: u32,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let req_frame = build_walk_read_clunk_frame(seq, path, offset, max_len)?;
+    let resp_bytes = send_frame_decompressed(client, &req_frame).await?;
+    parse_walk_read_clunk_response(path, &resp_bytes)
+}
+
+async fn walk_read_clunk_range_onion(
+    hops: &[OnionHop],
+    seq: u64,
+    path: &str,
+    offset: u32,
+    max_len: u32,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let req_frame = build_walk_read_clunk_frame(seq, path, offset, max_len)?;
+    let raw_resp = send_via_onion(hops, &req_frame).await?;
+    let resp_bytes = maybe_decompress_frame(raw_resp)?;
+    parse_walk_read_clunk_response(path, &resp_bytes)
 }
 
 async fn walk_read_clunk(
@@ -948,17 +988,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let listing = String::from_utf8_lossy(&bytes);
             println!("{listing}");
         }
+        Commands::Stun { seed_addr } => {
+            let addr: SocketAddr = seed_addr.parse()?;
+            let resp = query_stun(addr).await?;
+            println!("observed_addr:     {}", resp.observed_addr);
+            println!("responder_node_id: {}", encode_hex(&resp.responder_node_id));
+            println!("verified:          ed25519 OK");
+        }
         Commands::Cat {
             addr,
             pubkey_hex,
             path,
             offset,
             len,
+            hops,
         } => {
             let socket_addr: SocketAddr = addr.parse()?;
             let pubkey = parse_pubkey_hex(&pubkey_hex)?;
-            let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
-            let bytes = walk_read_clunk_range(&client, 1, &path, offset, len).await?;
+            let mut circuit_hops = Vec::new();
+            for spec in &hops {
+                let trimmed = spec.trim();
+                if !trimmed.is_empty() {
+                    let (hop_addr, hop_pub) = parse_get_peer(trimmed)?;
+                    circuit_hops.push(OnionHop {
+                        addr: hop_addr,
+                        noise_pubkey: hop_pub,
+                    });
+                }
+            }
+            let bytes = if circuit_hops.is_empty() {
+                let client = SxpUdpClient::connect(socket_addr, pubkey).await?;
+                walk_read_clunk_range(&client, 1, &path, offset, len).await?
+            } else {
+                circuit_hops.push(OnionHop {
+                    addr: socket_addr,
+                    noise_pubkey: pubkey,
+                });
+                walk_read_clunk_range_onion(&circuit_hops, 1, &path, offset, len).await?
+            };
             let mut stdout = io::stdout().lock();
             stdout.write_all(&bytes)?;
             stdout.flush()?;

@@ -3198,7 +3198,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let blob_writer = StreamingDiskBlobWriter::new(Arc::clone(&blobs), ns.clone());
 
-    let udp_server = SxpUdpServer::bind(&cli.udp_bind, noise_kp.clone()).await?;
+    let udp_server = SxpUdpServer::bind(&cli.udp_bind, noise_kp.clone())
+        .await?
+        .with_signing_key(signing_key.clone());
     let udp_addr = udp_server.local_addr()?;
     let udp_push = udp_server.push_handle();
     let ws_listener = TcpListener::bind(&cli.ws_bind).await?;

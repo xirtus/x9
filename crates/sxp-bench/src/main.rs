@@ -12,6 +12,7 @@ use ed25519_dalek::SigningKey;
 use sxp_blob::MemBlobStore;
 use sxp_cap::{CapToken, NodeId, Rights};
 use sxp_ns::{BlobProvider, MemNamespace, Session};
+use sxp_transport::onion::{send_via_onion, OnionHop};
 use sxp_transport::{encode_hex, fetch_blob_parallel, Keypair, SxpUdpClient, SxpUdpServer};
 use sxp_ui::{style, UiBuilder, UiKind, NO_NODE};
 use sxp_wire::payload::{CondReadReq, ReadReq, WalkReq};
@@ -893,7 +894,69 @@ async fn main() {
     let typical_minimal_spa_gzip_bytes: usize = 180 * 1024;
     let ui_footprint_factor = typical_minimal_spa_gzip_bytes as f64 / x9_ui_plus_wasm as f64;
 
+    // =========================================================================
+    // BENCHMARK 7: 2-Hop Encrypted Onion Circuit Latency (Live Localhost UDP)
+    // =========================================================================
+    const ONION_REQS: usize = 200;
+    let relay_kp = Keypair::generate().expect("generate relay keypair");
+    let relay_pub = relay_kp.public;
+    let relay_server = SxpUdpServer::bind("127.0.0.1:0", relay_kp)
+        .await
+        .expect("bind relay udp server");
+    let relay_addr = relay_server.local_addr().expect("relay local addr");
+    let relay_server_task = tokio::spawn(async move {
+        let _ = relay_server
+            .serve(|_req, _resp| Err(sxp_wire::WireError::BufferTooSmall))
+            .await;
+    });
+
+    let onion_hops = [
+        OnionHop {
+            addr: relay_addr,
+            noise_pubkey: relay_pub,
+        },
+        OnionHop {
+            addr: sxp_addr,
+            noise_pubkey: server_pub,
+        },
+    ];
+
+    // Warmup 20 requests
+    for i in 0u64..20 {
+        let len = build_x9_read_frame(&mut x9_req_buf, 90_000 + i, 7, TELEMETRY_PATH, 1024);
+        let resp = send_via_onion(&onion_hops, &x9_req_buf[..len])
+            .await
+            .expect("onion warmup");
+        let view = FrameView::parse_and_validate(&resp).expect("onion warmup parse");
+        assert_eq!(view.ops().nth(1).expect("read op").body, TELEMETRY_BODY);
+    }
+
+    let mut onion_lat = Vec::with_capacity(ONION_REQS);
+    let onion_start = Instant::now();
+    for i in 0..ONION_REQS {
+        let len = build_x9_read_frame(
+            &mut x9_req_buf,
+            91_000 + i as u64,
+            7,
+            TELEMETRY_PATH,
+            1024,
+        );
+        let rt = Instant::now();
+        let resp = send_via_onion(&onion_hops, &x9_req_buf[..len])
+            .await
+            .expect("onion send");
+        let view = FrameView::parse_and_validate(&resp).expect("onion parse");
+        let read_op = view.ops().nth(1).expect("onion read op");
+        assert_eq!(read_op.body, TELEMETRY_BODY);
+        onion_lat.push(rt.elapsed());
+    }
+    let onion_total = onion_start.elapsed();
+    let onion_rps = ONION_REQS as f64 / onion_total.as_secs_f64();
+    let onion_p50 = percentile_us(&mut onion_lat, 0.50);
+    let onion_p99 = percentile_us(&mut onion_lat, 0.99);
+
     // Clean up background servers
+    relay_server_task.abort();
     sxp_server_task.abort();
     http_server_task.abort();
 
@@ -976,5 +1039,11 @@ async fn main() {
         KINTSUGI_SHADER_WASM_BYTES,
         x9_ui_plus_wasm,
         ui_footprint_factor,
+    );
+    println!(
+        "| 7 | **2-Hop Onion Circuit** ({ONION_REQS} reqs, `Client → Relay → Exit → Relay → Client`) | **{:.0} req/s** · p50 **{:.1} µs** · p99 **{:.1} µs** | N/A (requires external Tor/I2P overlay) | Opt-in 2× `Noise_N` X25519 + ChaCha20-Poly1305 layers on same UDP socket |",
+        onion_rps,
+        onion_p50,
+        onion_p99,
     );
 }

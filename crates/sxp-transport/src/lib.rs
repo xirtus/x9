@@ -7,10 +7,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use snow::StatelessTransportState;
 use sxp_blob::{BlobAssembler, Chunk};
@@ -22,21 +22,27 @@ use tokio::task::JoinSet;
 
 pub mod discovery;
 pub mod gossip;
+pub mod nat;
+pub mod onion;
 pub mod swarm;
 
 /// Noise protocol pattern used by SXP UDP transport.
 pub const NOISE_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 
-/// Maximum plaintext bytes per UDP fragment (fits comfortably under macOS's 9216-byte UDP limit).
-const MAX_FRAG_PLAINTEXT: usize = 8192;
+/// Maximum plaintext bytes per UDP fragment supported by the receive buffer (Linux loopback MTU).
+const MAX_FRAG_PLAINTEXT_CAP: usize = 56_000;
 /// Noise AEAD tag overhead (ChaCha20-Poly1305 = 16 bytes).
 const NOISE_TAG_LEN: usize = 16;
 /// Header length for `TAG_DATA`: `[tag:1][msg_id:4][frag_idx:2][frag_total:2][nonce:8]`.
 const DATA_HEADER_LEN: usize = 17;
-/// Maximum UDP datagram receive buffer size.
-const MAX_DATAGRAM_LEN: usize = DATA_HEADER_LEN + MAX_FRAG_PLAINTEXT + NOISE_TAG_LEN + 64;
-/// Maximum SXP response buffer size (128 KiB, accommodates 64 KiB `HashChunk` + headers).
-const MAX_FRAME_LEN: usize = 128 * 1024;
+/// Maximum UDP datagram receive buffer size (accommodates up to 56 KiB Linux loopback fragments).
+const MAX_DATAGRAM_LEN: usize = DATA_HEADER_LEN + MAX_FRAG_PLAINTEXT_CAP + NOISE_TAG_LEN + 64;
+/// Maximum SXP response buffer size (320 KiB, accommodates up to 4 batched 64 KiB `HashChunk` ops + headers/compression).
+const MAX_FRAME_LEN: usize = 320 * 1024;
+/// Maximum number of `HashFetch` ops packed into a single compound `SXP9` request frame.
+const MAX_HASH_FETCH_BATCH: usize = 4;
+/// Default maximum number of reusable buffers retained by [`BufferPool`].
+const DEFAULT_BUFFER_POOL_CAP: usize = 64;
 
 const TAG_HANDSHAKE_INIT: u8 = 0x01;
 const TAG_HANDSHAKE_RESP: u8 = 0x02;
@@ -52,6 +58,174 @@ const INITIAL_SRTT_MS: f64 = 100.0;
 const INITIAL_RTTVAR_MS: f64 = 50.0;
 
 static NEXT_FETCH_SEQ: AtomicU64 = AtomicU64::new(0x4841_5348_0000_0001);
+
+/// Thread-safe reusable byte-buffer pool for minimizing per-datagram heap allocations
+/// on UDP RX/TX hot paths.
+#[derive(Clone, Debug)]
+pub struct BufferPool {
+    buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+    max_buffers: usize,
+}
+
+impl Default for BufferPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_BUFFER_POOL_CAP)
+    }
+}
+
+impl BufferPool {
+    /// Create a new [`BufferPool`] retaining at most `max_buffers` pooled buffers.
+    pub fn new(max_buffers: usize) -> Self {
+        Self {
+            buffers: Arc::new(Mutex::new(Vec::with_capacity(max_buffers.min(64)))),
+            max_buffers,
+        }
+    }
+
+    /// Acquire a cleared buffer with at least `min_cap` bytes of capacity.
+    ///
+    /// Reuses the best-fitting pooled buffer when available to avoid heap allocations.
+    pub fn acquire(&self, min_cap: usize) -> Vec<u8> {
+        let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((best_idx, _)) = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= min_cap)
+            .min_by_key(|(_, b)| b.capacity())
+        {
+            let mut buf = pool.swap_remove(best_idx);
+            buf.clear();
+            return buf;
+        }
+        drop(pool);
+        Vec::with_capacity(min_cap)
+    }
+
+    /// Return `buf` to the pool for reuse, dropping it if the pool is already at capacity.
+    pub fn release(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || self.max_buffers == 0 {
+            return;
+        }
+        buf.clear();
+        let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < self.max_buffers {
+            pool.push(buf);
+        }
+    }
+
+    /// Return the number of buffers currently cached in the pool.
+    pub fn len(&self) -> usize {
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Return `true` if no buffers are currently cached in the pool.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Return the maximum number of buffers this pool will retain.
+    pub fn max_buffers(&self) -> usize {
+        self.max_buffers
+    }
+}
+
+struct PooledBuf<'a> {
+    pool: &'a BufferPool,
+    buf: Vec<u8>,
+}
+
+impl<'a> PooledBuf<'a> {
+    fn acquire(pool: &'a BufferPool, len: usize) -> Self {
+        let mut buf = pool.acquire(len);
+        buf.resize(len, 0);
+        Self { pool, buf }
+    }
+}
+
+impl Drop for PooledBuf<'_> {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        self.pool.release(buf);
+    }
+}
+
+/// Adaptive UDP fragmentation MTU profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MtuProfile {
+    /// Safe across the public internet, WireGuard tunnels, and PPPoE (`1_200` byte max fragment payload).
+    Wan = 0,
+    /// Fast LAN / macOS jumbo datagrams (`8_400` byte max fragment payload).
+    Lan = 1,
+    /// Loopback interface (`8_400` bytes on macOS/BSD to respect 9216-byte `net.inet.udp.maxdgram`,
+    /// `56_000` bytes on Linux to minimize 64 KiB chunk fragmentation).
+    Loopback = 2,
+}
+
+impl MtuProfile {
+    /// Return the maximum plaintext payload bytes per UDP fragment for this profile.
+    pub const fn max_frag_payload(self) -> usize {
+        match self {
+            Self::Wan => 1_200,
+            Self::Lan => 8_400,
+            Self::Loopback => {
+                #[cfg(target_os = "linux")]
+                {
+                    56_000
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    8_400
+                }
+            }
+        }
+    }
+
+    /// Auto-select an [`MtuProfile`] for `remote_addr`:
+    /// - [`MtuProfile::Loopback`] when `remote_addr.ip().is_loopback()`
+    /// - [`MtuProfile::Lan`] for RFC1918 private IPv4, link-local, or IPv6 ULA addresses
+    /// - [`MtuProfile::Wan`] otherwise
+    pub fn for_addr(remote_addr: SocketAddr) -> Self {
+        let ip = remote_addr.ip();
+        if ip.is_loopback() {
+            return Self::Loopback;
+        }
+        match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_private() || v4.is_link_local() {
+                    Self::Lan
+                } else {
+                    Self::Wan
+                }
+            }
+            IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
+                    Self::Lan
+                } else {
+                    Self::Wan
+                }
+            }
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Wan,
+            1 => Self::Lan,
+            _ => Self::Loopback,
+        }
+    }
+}
+
+/// Reusable session resumption ticket for fast `Noise_IK` reconnect with pre-seeded SRTT.
+#[derive(Debug, Clone)]
+pub struct SessionTicket {
+    pub remote_addr: SocketAddr,
+    pub remote_pubkey: [u8; 32],
+    pub local_keypair: Keypair,
+    pub srtt_ms: f64,
+}
 
 /// WireGuard / RFC 6479 style O(1), zero-allocation 64-bit sliding anti-replay window.
 ///
@@ -143,6 +317,20 @@ impl RttEstimator {
             initialized: false,
             srtt_ms: INITIAL_SRTT_MS,
             rttvar_ms: INITIAL_RTTVAR_MS,
+        }
+    }
+
+    /// Create an initialized RTT estimator pre-seeded from a cached session ticket's SRTT.
+    pub fn with_seed_ms(srtt_ms: f64) -> Self {
+        let clamped = if srtt_ms.is_finite() && srtt_ms >= 0.0 {
+            srtt_ms
+        } else {
+            INITIAL_SRTT_MS
+        };
+        Self {
+            initialized: true,
+            srtt_ms: clamped,
+            rttvar_ms: (clamped * 0.25).max(1.0),
         }
     }
 
@@ -403,14 +591,17 @@ impl PartialMessage {
         }
     }
 
-    fn insert(&mut self, idx: u16, data: Vec<u8>) -> Option<Vec<u8>> {
+    fn insert(&mut self, idx: u16, data: Vec<u8>, pool: &BufferPool) -> Option<Vec<u8>> {
         let i = idx as usize;
         if i >= self.frags.len() {
+            pool.release(data);
             return None;
         }
         if self.frags[i].is_none() {
             self.frags[i] = Some(data);
             self.received += 1;
+        } else {
+            pool.release(data);
         }
         if self.received == self.total {
             let total_len: usize = self
@@ -418,16 +609,31 @@ impl PartialMessage {
                 .iter()
                 .map(|f| f.as_ref().map_or(0, Vec::len))
                 .sum();
-            let mut out = Vec::with_capacity(total_len);
+            let mut out = pool.acquire(total_len);
             for frag in &mut self.frags {
                 if let Some(bytes) = frag.take() {
                     out.extend_from_slice(&bytes);
+                    pool.release(bytes);
                 }
             }
             Some(out)
         } else {
             None
         }
+    }
+
+    fn release_all(&mut self, pool: &BufferPool) {
+        for frag in &mut self.frags {
+            if let Some(bytes) = frag.take() {
+                pool.release(bytes);
+            }
+        }
+    }
+}
+
+fn clear_partials(partials: &mut HashMap<u32, PartialMessage>, pool: &BufferPool) {
+    for (_, mut pm) in partials.drain() {
+        pm.release_all(pool);
     }
 }
 
@@ -440,6 +646,7 @@ fn extract_frame_seq(frame: &[u8]) -> Result<u64, TransportError> {
     ]))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_fragmented(
     socket: &UdpSocket,
     target: Option<SocketAddr>,
@@ -447,33 +654,43 @@ async fn send_fragmented(
     msg_id: u32,
     next_nonce: &AtomicU64,
     frame: &[u8],
+    max_frag_payload: usize,
+    pool: &BufferPool,
 ) -> Result<(), TransportError> {
-    let chunks: Vec<&[u8]> = if frame.is_empty() {
-        vec![&[]]
+    let max_frag = max_frag_payload.clamp(512, MAX_FRAG_PLAINTEXT_CAP);
+    let frag_count = if frame.is_empty() {
+        1usize
     } else {
-        frame.chunks(MAX_FRAG_PLAINTEXT).collect()
+        frame.len().div_ceil(max_frag)
     };
-    let frag_total = u16::try_from(chunks.len())
+    let frag_total = u16::try_from(frag_count)
         .map_err(|_| TransportError::Protocol("frame exceeds max fragment count".into()))?;
 
-    let mut pkt = vec![0u8; DATA_HEADER_LEN + MAX_FRAG_PLAINTEXT + NOISE_TAG_LEN];
-    for (idx, chunk) in chunks.iter().enumerate() {
+    let mut pkt = PooledBuf::acquire(pool, DATA_HEADER_LEN + max_frag + NOISE_TAG_LEN);
+    for idx in 0..frag_count {
+        let chunk: &[u8] = if frame.is_empty() {
+            &[]
+        } else {
+            let start = idx * max_frag;
+            let end = (start + max_frag).min(frame.len());
+            &frame[start..end]
+        };
         let nonce = next_nonce.fetch_add(1, Ordering::Relaxed);
 
-        let ct_len = transport.write_message(nonce, chunk, &mut pkt[DATA_HEADER_LEN..])?;
-        pkt[0] = TAG_DATA;
-        pkt[1..5].copy_from_slice(&msg_id.to_le_bytes());
-        pkt[5..7].copy_from_slice(&(idx as u16).to_le_bytes());
-        pkt[7..9].copy_from_slice(&frag_total.to_le_bytes());
-        pkt[9..17].copy_from_slice(&nonce.to_le_bytes());
+        let ct_len = transport.write_message(nonce, chunk, &mut pkt.buf[DATA_HEADER_LEN..])?;
+        pkt.buf[0] = TAG_DATA;
+        pkt.buf[1..5].copy_from_slice(&msg_id.to_le_bytes());
+        pkt.buf[5..7].copy_from_slice(&(idx as u16).to_le_bytes());
+        pkt.buf[7..9].copy_from_slice(&frag_total.to_le_bytes());
+        pkt.buf[9..17].copy_from_slice(&nonce.to_le_bytes());
 
         let total_pkt_len = DATA_HEADER_LEN + ct_len;
         match target {
             Some(addr) => {
-                socket.send_to(&pkt[..total_pkt_len], addr).await?;
+                socket.send_to(&pkt.buf[..total_pkt_len], addr).await?;
             }
             None => {
-                socket.send(&pkt[..total_pkt_len]).await?;
+                socket.send(&pkt.buf[..total_pkt_len]).await?;
             }
         }
     }
@@ -484,6 +701,7 @@ fn decrypt_fragment(
     transport: &StatelessTransportState,
     replay: &mut ReplayWindow,
     pkt: &[u8],
+    pool: &BufferPool,
 ) -> Result<(u32, u16, u16, Vec<u8>), TransportError> {
     if pkt.len() < DATA_HEADER_LEN + NOISE_TAG_LEN || pkt[0] != TAG_DATA {
         return Err(TransportError::Protocol("truncated or invalid data packet".into()));
@@ -502,10 +720,18 @@ fn decrypt_fragment(
         return Err(TransportError::Protocol("replayed or stale nonce".into()));
     }
     let ciphertext = &pkt[DATA_HEADER_LEN..];
-    let mut plaintext = vec![0u8; ciphertext.len()];
-    let pt_len = transport.read_message(nonce, ciphertext, &mut plaintext)?;
+    let mut plaintext = pool.acquire(ciphertext.len());
+    plaintext.resize(ciphertext.len(), 0);
+    let pt_len = match transport.read_message(nonce, ciphertext, &mut plaintext) {
+        Ok(len) => len,
+        Err(e) => {
+            pool.release(plaintext);
+            return Err(e.into());
+        }
+    };
     // Only advance the anti-replay window after Noise AEAD authentication succeeds.
     if !replay.check_and_update(nonce) {
+        pool.release(plaintext);
         return Err(TransportError::Protocol("replayed or stale nonce".into()));
     }
     plaintext.truncate(pt_len);
@@ -531,6 +757,7 @@ struct PeerSession {
 pub struct PushHandle {
     socket: Arc<UdpSocket>,
     peers: Arc<Mutex<HashMap<SocketAddr, PeerTx>>>,
+    pool: BufferPool,
 }
 
 /// Alias for [`PushHandle`].
@@ -553,6 +780,7 @@ impl PushHandle {
         .ok_or_else(|| TransportError::Protocol(format!("unknown or disconnected peer {peer}")))?;
 
         let msg_id = peer_tx.next_msg_id.fetch_add(1, Ordering::Relaxed);
+        let max_frag = MtuProfile::for_addr(peer).max_frag_payload();
         send_fragmented(
             &self.socket,
             Some(peer),
@@ -560,6 +788,8 @@ impl PushHandle {
             msg_id,
             &peer_tx.next_send_nonce,
             frame,
+            max_frag,
+            &self.pool,
         )
         .await
     }
@@ -574,6 +804,7 @@ impl PushHandle {
         let mut delivered = 0usize;
         for (addr, peer_tx) in snapshot {
             let msg_id = peer_tx.next_msg_id.fetch_add(1, Ordering::Relaxed);
+            let max_frag = MtuProfile::for_addr(addr).max_frag_payload();
             if send_fragmented(
                 &self.socket,
                 Some(addr),
@@ -581,6 +812,8 @@ impl PushHandle {
                 msg_id,
                 &peer_tx.next_send_nonce,
                 frame,
+                max_frag,
+                &self.pool,
             )
             .await
             .is_ok()
@@ -592,11 +825,16 @@ impl PushHandle {
     }
 }
 
+/// Maximum number of active onion return-route entries tracked per [`SxpUdpServer`].
+const MAX_ONION_ROUTES: usize = 4096;
+
 /// Encrypted UDP + `Noise_IK` server for SXP frames.
 pub struct SxpUdpServer {
     socket: Arc<UdpSocket>,
     keypair: Keypair,
     peer_registry: Arc<Mutex<HashMap<SocketAddr, PeerTx>>>,
+    pool: BufferPool,
+    signing_key: Option<Arc<ed25519_dalek::SigningKey>>,
 }
 
 impl SxpUdpServer {
@@ -607,7 +845,16 @@ impl SxpUdpServer {
             socket,
             keypair,
             peer_registry: Arc::new(Mutex::new(HashMap::new())),
+            pool: BufferPool::default(),
+            signing_key: None,
         })
+    }
+
+    /// Attach an Ed25519 [`ed25519_dalek::SigningKey`] so this server automatically
+    /// responds to authenticated `X9NP` STUN reflexive-address queries on the same UDP socket.
+    pub fn with_signing_key(mut self, key: ed25519_dalek::SigningKey) -> Self {
+        self.signing_key = Some(Arc::new(key));
+        self
     }
 
     /// Return the local bound UDP socket address.
@@ -626,6 +873,7 @@ impl SxpUdpServer {
         PushHandle {
             socket: Arc::clone(&self.socket),
             peers: Arc::clone(&self.peer_registry),
+            pool: self.pool.clone(),
         }
     }
 
@@ -639,16 +887,98 @@ impl SxpUdpServer {
     {
         let handler = Arc::new(handler);
         let mut peers: HashMap<SocketAddr, PeerSession> = HashMap::new();
-        let mut rx_buf = vec![0u8; MAX_DATAGRAM_LEN];
+        let onion_routes: Arc<Mutex<HashMap<u64, SocketAddr>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mut rx_buf = PooledBuf::acquire(&self.pool, MAX_DATAGRAM_LEN);
         let mut hs_payload = [0u8; 256];
         let mut hs_resp = [0u8; 256];
 
         loop {
-            let (n, peer_addr) = self.socket.recv_from(&mut rx_buf).await?;
+            let (n, peer_addr) = self.socket.recv_from(&mut rx_buf.buf).await?;
             if n == 0 {
                 continue;
             }
-            let pkt = &rx_buf[..n];
+            let pkt = &rx_buf.buf[..n];
+
+            // Multiplex special 4-byte magic datagrams (STUN NAT traversal + Noise_N Onion routing)
+            // on the same UDP socket with zero extra ports.
+            if pkt.len() >= 4 {
+                if pkt[..4] == nat::NAT_MAGIC {
+                    if let (Some(nonce), Some(key)) =
+                        (nat::decode_stun_request(pkt), self.signing_key.as_ref())
+                    {
+                        let now_secs = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let resp = nat::build_signed_stun_response(nonce, peer_addr, key, now_secs);
+                        let wire = nat::encode_stun_response(&resp);
+                        let sock = Arc::clone(&self.socket);
+                        tokio::spawn(async move {
+                            let _ = sock.send_to(&wire, peer_addr).await;
+                        });
+                    }
+                    continue;
+                }
+
+                if pkt[..4] == onion::ONION_MAGIC {
+                    let datagram = pkt.to_vec();
+                    let priv_key = self.keypair.private;
+                    let sock = Arc::clone(&self.socket);
+                    let handler = Arc::clone(&handler);
+                    let routes = Arc::clone(&onion_routes);
+                    let pool = self.pool.clone();
+                    tokio::spawn(async move {
+                        match onion::peel_onion(&priv_key, &datagram) {
+                            Ok(onion::OnionPeel::Forward {
+                                circuit_id,
+                                next_hop,
+                                inner_packet,
+                            }) => {
+                                {
+                                    let mut map = routes.lock().unwrap_or_else(|e| e.into_inner());
+                                    if map.len() >= MAX_ONION_ROUTES && !map.contains_key(&circuit_id) {
+                                        map.clear();
+                                    }
+                                    map.insert(circuit_id, peer_addr);
+                                }
+                                let _ = sock.send_to(&inner_packet, next_hop).await;
+                            }
+                            Ok(onion::OnionPeel::Exit {
+                                circuit_id,
+                                payload,
+                            }) => {
+                                let mut resp_buf = PooledBuf::acquire(&pool, MAX_FRAME_LEN);
+                                if let Ok(resp_len) = handler(&payload, &mut resp_buf.buf) {
+                                    let reply =
+                                        onion::encode_onion_reply(circuit_id, &resp_buf.buf[..resp_len]);
+                                    let _ = sock.send_to(&reply, peer_addr).await;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    });
+                    continue;
+                }
+
+                if pkt[..4] == onion::ONION_REPLY_MAGIC {
+                    if let Some((circuit_id, _)) = onion::decode_onion_reply(pkt) {
+                        let prev_peer = {
+                            let map = onion_routes.lock().unwrap_or_else(|e| e.into_inner());
+                            map.get(&circuit_id).copied()
+                        };
+                        if let Some(prev_peer) = prev_peer {
+                            let reply_bytes = pkt.to_vec();
+                            let sock = Arc::clone(&self.socket);
+                            tokio::spawn(async move {
+                                let _ = sock.send_to(&reply_bytes, prev_peer).await;
+                            });
+                        }
+                    }
+                    continue;
+                }
+            }
+
             match pkt[0] {
                 TAG_HANDSHAKE_INIT => {
                     let builder = snow::Builder::new(NOISE_PATTERN.parse()?);
@@ -674,14 +1004,16 @@ impl SxpUdpServer {
                         let mut reg = self.peer_registry.lock().unwrap_or_else(|e| e.into_inner());
                         reg.insert(peer_addr, peer_tx.clone());
                     }
-                    peers.insert(
+                    if let Some(mut old) = peers.insert(
                         peer_addr,
                         PeerSession {
                             tx: peer_tx,
                             replay: ReplayWindow::new(),
                             partial: HashMap::new(),
                         },
-                    );
+                    ) {
+                        clear_partials(&mut old.partial, &self.pool);
+                    }
                     let resp_bytes = hs_resp[..1 + resp_len].to_vec();
                     let sock = Arc::clone(&self.socket);
                     tokio::spawn(async move {
@@ -693,7 +1025,7 @@ impl SxpUdpServer {
                         continue;
                     };
                     let Ok((msg_id, frag_idx, frag_total, plaintext)) =
-                        decrypt_fragment(&peer.tx.transport, &mut peer.replay, pkt)
+                        decrypt_fragment(&peer.tx.transport, &mut peer.replay, pkt, &self.pool)
                     else {
                         continue;
                     };
@@ -703,13 +1035,13 @@ impl SxpUdpServer {
                     } else {
                         // Cap in-flight partial messages per peer to bound memory.
                         if peer.partial.len() > 64 && !peer.partial.contains_key(&msg_id) {
-                            peer.partial.clear();
+                            clear_partials(&mut peer.partial, &self.pool);
                         }
                         let entry = peer
                             .partial
                             .entry(msg_id)
                             .or_insert_with(|| PartialMessage::new(frag_total));
-                        let done = entry.insert(frag_idx, plaintext);
+                        let done = entry.insert(frag_idx, plaintext, &self.pool);
                         if done.is_some() {
                             peer.partial.remove(&msg_id);
                         }
@@ -722,10 +1054,14 @@ impl SxpUdpServer {
                         let next_send_nonce = Arc::clone(&peer.tx.next_send_nonce);
                         let next_msg_id = Arc::clone(&peer.tx.next_msg_id);
                         let handler = Arc::clone(&handler);
+                        let pool = self.pool.clone();
+                        let peer_mtu = MtuProfile::for_addr(peer_addr).max_frag_payload();
 
                         tokio::spawn(async move {
-                            let mut resp_buf = vec![0u8; MAX_FRAME_LEN];
-                            if let Ok(resp_len) = handler(&req_frame, &mut resp_buf) {
+                            let mut resp_buf = PooledBuf::acquire(&pool, MAX_FRAME_LEN);
+                            let res = handler(&req_frame, &mut resp_buf.buf);
+                            pool.release(req_frame);
+                            if let Ok(resp_len) = res {
                                 let resp_msg_id = next_msg_id.fetch_add(1, Ordering::Relaxed);
                                 let _ = send_fragmented(
                                     &sock,
@@ -733,7 +1069,9 @@ impl SxpUdpServer {
                                     &transport,
                                     resp_msg_id,
                                     &next_send_nonce,
-                                    &resp_buf[..resp_len],
+                                    &resp_buf.buf[..resp_len],
+                                    peer_mtu,
+                                    &pool,
                                 )
                                 .await;
                             }
@@ -769,6 +1107,8 @@ impl Drop for PendingGuard<'_> {
 /// many encrypted SXP requests in flight simultaneously with zero head-of-line blocking.
 pub struct SxpUdpClient {
     socket: Arc<UdpSocket>,
+    remote_addr: SocketAddr,
+    remote_pubkey: [u8; 32],
     local_keypair: Keypair,
     transport: Arc<StatelessTransportState>,
     next_send_nonce: AtomicU64,
@@ -776,6 +1116,8 @@ pub struct SxpUdpClient {
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>>,
     push_tx: broadcast::Sender<Vec<u8>>,
     rtt: Arc<Mutex<RttEstimator>>,
+    pool: BufferPool,
+    mtu_profile: AtomicU8,
     rx_task: tokio::task::JoinHandle<()>,
     timeout_override: Option<Duration>,
     max_retries: usize,
@@ -803,6 +1145,27 @@ impl SxpUdpClient {
         server_addr: SocketAddr,
         server_pubkey: [u8; 32],
         local_keypair: Keypair,
+    ) -> Result<Self, TransportError> {
+        Self::connect_inner(server_addr, server_pubkey, local_keypair, None).await
+    }
+
+    /// Reconnect using a previously exported [`SessionTicket`], reusing the authenticated
+    /// local keypair and pre-seeding the [`RttEstimator`] with the cached `srtt_ms`.
+    pub async fn connect_with_ticket(ticket: &SessionTicket) -> Result<Self, TransportError> {
+        Self::connect_inner(
+            ticket.remote_addr,
+            ticket.remote_pubkey,
+            ticket.local_keypair.clone(),
+            Some(ticket.srtt_ms),
+        )
+        .await
+    }
+
+    async fn connect_inner(
+        server_addr: SocketAddr,
+        server_pubkey: [u8; 32],
+        local_keypair: Keypair,
+        cached_srtt_ms: Option<f64>,
     ) -> Result<Self, TransportError> {
         let bind_addr = if server_addr.is_ipv6() {
             "[::]:0"
@@ -837,30 +1200,41 @@ impl SxpUdpClient {
                     let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
                         Arc::new(Mutex::new(HashMap::new()));
                     let (push_tx, _) = broadcast::channel(PUSH_CHANNEL_CAPACITY);
-                    let mut rtt_est = RttEstimator::new();
+                    let mut rtt_est = match cached_srtt_ms {
+                        Some(seed_ms) => RttEstimator::with_seed_ms(seed_ms),
+                        None => RttEstimator::new(),
+                    };
                     if attempt == 0 {
                         rtt_est.update(hs_rtt);
                     }
                     let rtt = Arc::new(Mutex::new(rtt_est));
+                    let pool = BufferPool::default();
+                    let mtu_profile = AtomicU8::new(MtuProfile::for_addr(server_addr) as u8);
 
                     let rx_socket = Arc::clone(&socket);
                     let rx_transport = Arc::clone(&transport);
                     let rx_pending = Arc::clone(&pending);
                     let rx_push_tx = push_tx.clone();
+                    let rx_pool = pool.clone();
                     let rx_task = tokio::spawn(async move {
-                        let mut rx_buf = vec![0u8; MAX_DATAGRAM_LEN];
+                        let mut rx_buf = PooledBuf::acquire(&rx_pool, MAX_DATAGRAM_LEN);
                         let mut partials: HashMap<u32, PartialMessage> = HashMap::new();
                         let mut replay = ReplayWindow::new();
 
                         loop {
-                            let Ok(n) = rx_socket.recv(&mut rx_buf).await else {
+                            let Ok(n) = rx_socket.recv(&mut rx_buf.buf).await else {
                                 break;
                             };
-                            if n == 0 || rx_buf[0] != TAG_DATA {
+                            if n == 0 || rx_buf.buf[0] != TAG_DATA {
                                 continue;
                             }
                             let Ok((resp_msg_id, frag_idx, frag_total, plaintext)) =
-                                decrypt_fragment(&rx_transport, &mut replay, &rx_buf[..n])
+                                decrypt_fragment(
+                                    &rx_transport,
+                                    &mut replay,
+                                    &rx_buf.buf[..n],
+                                    &rx_pool,
+                                )
                             else {
                                 continue;
                             };
@@ -869,12 +1243,12 @@ impl SxpUdpClient {
                                 Some(plaintext)
                             } else {
                                 if partials.len() > 64 && !partials.contains_key(&resp_msg_id) {
-                                    partials.clear();
+                                    clear_partials(&mut partials, &rx_pool);
                                 }
                                 let entry = partials
                                     .entry(resp_msg_id)
                                     .or_insert_with(|| PartialMessage::new(frag_total));
-                                let done = entry.insert(frag_idx, plaintext);
+                                let done = entry.insert(frag_idx, plaintext, &rx_pool);
                                 if done.is_some() {
                                     partials.remove(&resp_msg_id);
                                 }
@@ -894,7 +1268,11 @@ impl SxpUdpClient {
                                     };
                                     if let Some(tx) = tx {
                                         let _ = tx.send(frame);
+                                    } else {
+                                        rx_pool.release(frame);
                                     }
+                                } else {
+                                    rx_pool.release(frame);
                                 }
                             }
                         }
@@ -902,6 +1280,8 @@ impl SxpUdpClient {
 
                     return Ok(Self {
                         socket,
+                        remote_addr: server_addr,
+                        remote_pubkey: server_pubkey,
                         local_keypair,
                         transport,
                         next_send_nonce: AtomicU64::new(0),
@@ -909,6 +1289,8 @@ impl SxpUdpClient {
                         pending,
                         push_tx,
                         rtt,
+                        pool,
+                        mtu_profile,
                         rx_task,
                         timeout_override: None,
                         max_retries: DEFAULT_MAX_RETRIES,
@@ -922,6 +1304,27 @@ impl SxpUdpClient {
         }
 
         Err(TransportError::Timeout)
+    }
+
+    /// Export a reusable [`SessionTicket`] containing the remote endpoint, authenticated
+    /// static keys, and current smoothed RTT for fast reconnect.
+    pub fn export_ticket(&self) -> SessionTicket {
+        SessionTicket {
+            remote_addr: self.remote_addr,
+            remote_pubkey: self.remote_pubkey,
+            local_keypair: self.local_keypair.clone(),
+            srtt_ms: self.srtt_ms(),
+        }
+    }
+
+    /// Return the active [`MtuProfile`] used for outbound UDP fragmentation.
+    pub fn mtu_profile(&self) -> MtuProfile {
+        MtuProfile::from_u8(self.mtu_profile.load(Ordering::Relaxed))
+    }
+
+    /// Override the auto-selected [`MtuProfile`] for outbound UDP fragmentation.
+    pub fn set_mtu_profile(&self, profile: MtuProfile) {
+        self.mtu_profile.store(profile as u8, Ordering::Relaxed);
     }
 
     /// Return this client's local X25519 public key.
@@ -983,6 +1386,7 @@ impl SxpUdpClient {
                 }
             };
 
+            let max_frag = self.mtu_profile().max_frag_payload();
             let send_start = Instant::now();
             send_fragmented(
                 &self.socket,
@@ -991,6 +1395,8 @@ impl SxpUdpClient {
                 msg_id,
                 &self.next_send_nonce,
                 frame,
+                max_frag,
+                &self.pool,
             )
             .await?;
 
@@ -1020,66 +1426,107 @@ impl SxpUdpClient {
     }
 }
 
+async fn fetch_hash_chunks_batch(
+    client: &SxpUdpClient,
+    digest: [u8; 32],
+    chunk_indices: &[u32],
+) -> Result<Vec<Chunk>, TransportError> {
+    if chunk_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let seq = NEXT_FETCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut frame_buf = [0u8; 512];
+    let mut writer = FrameWriter::new(&mut frame_buf, 0x4841_5348, seq, 0, 0)?;
+    let mut hash_req = [0u8; HashFetchReq::ENCODED_LEN];
+    for &chunk_index in chunk_indices {
+        HashFetchReq {
+            digest,
+            chunk_index,
+        }
+        .encode(&mut hash_req)?;
+        writer.push_op(Opcode::HashFetch, 0, Status::Ok, &hash_req)?;
+    }
+    let frame_len = writer.finish()?;
+
+    let resp_bytes = client.send_frame(&frame_buf[..frame_len]).await?;
+    let is_compressed = resp_bytes.len() >= FRAME_HEADER_LEN
+        && (resp_bytes[5] & sxp_wire::flags::COMPRESSED) != 0;
+
+    let mut pooled_decomp: Option<Vec<u8>> = None;
+    let view_slice: &[u8] = if is_compressed {
+        let mut decomp = client.pool.acquire(MAX_FRAME_LEN);
+        decomp.resize(MAX_FRAME_LEN, 0);
+        let n = match sxp_wire::decompress_frame_payload(&resp_bytes, &mut decomp) {
+            Ok(n) => n,
+            Err(e) => {
+                client.pool.release(decomp);
+                client.pool.release(resp_bytes);
+                return Err(e.into());
+            }
+        };
+        decomp.truncate(n);
+        pooled_decomp = Some(decomp);
+        pooled_decomp.as_deref().unwrap()
+    } else {
+        &resp_bytes
+    };
+
+    let parse_result = (|| -> Result<Vec<Chunk>, TransportError> {
+        let resp_view = FrameView::parse_and_validate(view_slice)?;
+        let mut chunks = Vec::with_capacity(chunk_indices.len());
+        for (&expected_idx, op) in chunk_indices.iter().zip(resp_view.ops()) {
+            if op.header.opcode_enum()? != Opcode::HashChunk {
+                return Err(TransportError::Protocol(
+                    "unexpected opcode in HashFetch response".into(),
+                ));
+            }
+            let status = Status::from_u16(op.header.status);
+            if status != Status::Ok {
+                return Err(TransportError::Protocol(format!(
+                    "peer returned status {status:?} for chunk {expected_idx}"
+                )));
+            }
+            let chunk_resp = HashChunkResp::decode(op.body)?;
+            if chunk_resp.digest != digest || chunk_resp.chunk_index != expected_idx {
+                return Err(TransportError::Protocol(
+                    "peer returned mismatched digest or chunk_index".into(),
+                ));
+            }
+            chunks.push(Chunk {
+                root_hash: chunk_resp.digest,
+                index: chunk_resp.chunk_index,
+                total_chunks: chunk_resp.total_chunks,
+                data: chunk_resp.data.to_vec(),
+            });
+        }
+        if chunks.len() != chunk_indices.len() {
+            return Err(TransportError::Protocol(format!(
+                "expected {} HashChunk ops, got {}",
+                chunk_indices.len(),
+                chunks.len()
+            )));
+        }
+        Ok(chunks)
+    })();
+
+    if let Some(decomp) = pooled_decomp {
+        client.pool.release(decomp);
+    }
+    client.pool.release(resp_bytes);
+
+    parse_result
+}
+
 async fn fetch_hash_chunk(
     client: &SxpUdpClient,
     digest: [u8; 32],
     chunk_index: u32,
 ) -> Result<Chunk, TransportError> {
-    let mut hash_req = [0u8; HashFetchReq::ENCODED_LEN];
-    HashFetchReq {
-        digest,
-        chunk_index,
-    }
-    .encode(&mut hash_req)?;
-
-    let seq = NEXT_FETCH_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut frame_buf = [0u8; 128];
-    let mut writer = FrameWriter::new(&mut frame_buf, 0x4841_5348, seq, 0, 0)?;
-    writer.push_op(Opcode::HashFetch, 0, Status::Ok, &hash_req)?;
-    let frame_len = writer.finish()?;
-
-    let resp_bytes = client.send_frame(&frame_buf[..frame_len]).await?;
-    let resp_bytes = if resp_bytes.len() >= FRAME_HEADER_LEN
-        && (resp_bytes[5] & sxp_wire::flags::COMPRESSED) != 0
-    {
-        let mut decomp = vec![0u8; MAX_FRAME_LEN];
-        let n = sxp_wire::decompress_frame_payload(&resp_bytes, &mut decomp)?;
-        decomp.truncate(n);
-        decomp
-    } else {
-        resp_bytes
-    };
-    let resp_view = FrameView::parse_and_validate(&resp_bytes)?;
-    let op = resp_view
-        .ops()
-        .next()
-        .ok_or_else(|| TransportError::Protocol("empty HashChunk response".into()))?;
-
-    if op.header.opcode_enum()? != Opcode::HashChunk {
-        return Err(TransportError::Protocol(
-            "unexpected opcode in HashFetch response".into(),
-        ));
-    }
-    let status = Status::from_u16(op.header.status);
-    if status != Status::Ok {
-        return Err(TransportError::Protocol(format!(
-            "peer returned status {status:?} for chunk {chunk_index}"
-        )));
-    }
-
-    let chunk_resp = HashChunkResp::decode(op.body)?;
-    if chunk_resp.digest != digest || chunk_resp.chunk_index != chunk_index {
-        return Err(TransportError::Protocol(
-            "peer returned mismatched digest or chunk_index".into(),
-        ));
-    }
-
-    Ok(Chunk {
-        root_hash: chunk_resp.digest,
-        index: chunk_resp.chunk_index,
-        total_chunks: chunk_resp.total_chunks,
-        data: chunk_resp.data.to_vec(),
-    })
+    let mut chunks = fetch_hash_chunks_batch(client, digest, &[chunk_index]).await?;
+    chunks
+        .pop()
+        .ok_or_else(|| TransportError::Protocol("empty HashChunk response".into()))
 }
 
 /// Fetch a content-addressed BLAKE3 blob over one or more connected [`SxpUdpClient`]s
@@ -1224,52 +1671,93 @@ pub async fn fetch_blob_resumable(
             .map_err(|e| TransportError::Protocol(e.to_string()));
     }
 
-    // 3. Fetch only `missing_chunks()` using the adaptive AIMD congestion window and
-    //    lowest-SRTT peer selection with automatic retry/failover on error.
+    // 3. Fetch only `missing_chunks()` using compound batched `HashFetch` frames (up to 4 ops
+    //    per SXP9 request), adaptive AIMD congestion window, and lowest-SRTT peer selection
+    //    with automatic single-chunk fallback and retry/failover on error.
     let mut pending: VecDeque<u32> = assembler.missing_chunks().into_iter().collect();
     let mut in_flight_per_peer = vec![0usize; sorted_clients.len()];
     let mut chunk_attempts: HashMap<u32, usize> = HashMap::new();
     let mut last_failed_peer: HashMap<u32, usize> = HashMap::new();
     let max_chunk_attempts = DEFAULT_MAX_RETRIES.max(sorted_clients.len().saturating_mul(2));
-    let mut in_flight: JoinSet<(u32, usize, Result<Chunk, TransportError>)> = JoinSet::new();
+    let mut batch_limit = MAX_HASH_FETCH_BATCH;
+    let mut in_flight_chunks = 0usize;
+    let mut in_flight: JoinSet<(Vec<u32>, usize, Result<Vec<Chunk>, TransportError>)> =
+        JoinSet::new();
 
     while !pending.is_empty() || !in_flight.is_empty() {
-        while in_flight.len() < cc.window() {
-            let Some(chunk_idx) = pending.pop_front() else {
+        while in_flight_chunks < cc.window() {
+            let Some(first_idx) = pending.pop_front() else {
                 break;
             };
-            let avoid = last_failed_peer.get(&chunk_idx).copied();
+            let avoid = last_failed_peer.get(&first_idx).copied();
             let peer_idx = select_srtt_peer(&in_flight_per_peer, avoid);
+
+            let remaining = pending.len() + 1;
+            let budget = cc.window().saturating_sub(in_flight_chunks).max(1);
+            let target_batch = if sorted_clients.len() > 1 && remaining <= sorted_clients.len() * 2 {
+                remaining.div_ceil(sorted_clients.len()).min(batch_limit)
+            } else {
+                batch_limit
+            }
+            .min(budget);
+
+            let mut batch = Vec::with_capacity(target_batch);
+            batch.push(first_idx);
+            while batch.len() < target_batch {
+                if let Some(&next_idx) = pending.front() {
+                    if last_failed_peer.get(&next_idx).copied() == Some(peer_idx) {
+                        break;
+                    }
+                    batch.push(pending.pop_front().unwrap());
+                } else {
+                    break;
+                }
+            }
+
+            in_flight_chunks += batch.len();
             in_flight_per_peer[peer_idx] += 1;
             let client = Arc::clone(&sorted_clients[peer_idx]);
             in_flight.spawn(async move {
-                let res = fetch_hash_chunk(&client, digest, chunk_idx).await;
-                (chunk_idx, peer_idx, res)
+                let res = fetch_hash_chunks_batch(&client, digest, &batch).await;
+                (batch, peer_idx, res)
             });
         }
 
         if let Some(joined) = in_flight.join_next().await {
-            let (chunk_idx, peer_idx, res) = joined.map_err(|e| {
+            let (batch, peer_idx, res) = joined.map_err(|e| {
                 TransportError::Protocol(format!("parallel chunk fetch task panicked: {e}"))
             })?;
+            in_flight_chunks = in_flight_chunks.saturating_sub(batch.len());
             in_flight_per_peer[peer_idx] = in_flight_per_peer[peer_idx].saturating_sub(1);
 
             match res {
-                Ok(chunk) => {
-                    cc.on_ack();
-                    assembler
-                        .push_chunk(chunk)
-                        .map_err(|e| TransportError::Protocol(e.to_string()))?;
+                Ok(chunks) => {
+                    for chunk in chunks {
+                        cc.on_ack();
+                        assembler
+                            .push_chunk(chunk)
+                            .map_err(|e| TransportError::Protocol(e.to_string()))?;
+                    }
                 }
                 Err(e) => {
                     cc.on_loss();
-                    last_failed_peer.insert(chunk_idx, peer_idx);
-                    let tries = chunk_attempts.entry(chunk_idx).or_insert(0);
-                    *tries += 1;
-                    if *tries >= max_chunk_attempts {
-                        return Err(e);
+                    if batch.len() > 1 {
+                        // Fall back to single-chunk fetches in case a peer has a smaller resp_buf
+                        // or one chunk in the batch failed independently.
+                        batch_limit = 1;
+                        for chunk_idx in batch {
+                            last_failed_peer.insert(chunk_idx, peer_idx);
+                            pending.push_back(chunk_idx);
+                        }
+                    } else if let Some(&chunk_idx) = batch.first() {
+                        last_failed_peer.insert(chunk_idx, peer_idx);
+                        let tries = chunk_attempts.entry(chunk_idx).or_insert(0);
+                        *tries += 1;
+                        if *tries >= max_chunk_attempts {
+                            return Err(e);
+                        }
+                        pending.push_back(chunk_idx);
                     }
-                    pending.push_back(chunk_idx);
                 }
             }
         }
@@ -1956,5 +2444,351 @@ mod tests {
         for h in servers {
             h.abort();
         }
+    }
+
+    #[test]
+    fn buffer_pool_reuses_buffers_and_respects_max_cap() {
+        let pool = BufferPool::new(4);
+        assert!(pool.is_empty());
+        assert_eq!(pool.max_buffers(), 4);
+
+        // Acquire, write, release, and re-acquire: must reuse the same heap allocation.
+        let mut b1 = pool.acquire(1024);
+        b1.extend_from_slice(b"hello sxp");
+        let ptr1 = b1.as_ptr();
+        let cap1 = b1.capacity();
+        pool.release(b1);
+        assert_eq!(pool.len(), 1);
+
+        let b2 = pool.acquire(512);
+        assert!(b2.is_empty());
+        assert_eq!(b2.as_ptr(), ptr1);
+        assert_eq!(b2.capacity(), cap1);
+        assert!(pool.is_empty());
+        pool.release(b2);
+
+        // Best-fit selection: smaller request picks smaller buffer over huge buffer.
+        let huge = pool.acquire(64 * 1024);
+        let huge_ptr = huge.as_ptr();
+        pool.release(huge);
+        assert_eq!(pool.len(), 2);
+
+        let small_again = pool.acquire(512);
+        assert_eq!(small_again.as_ptr(), ptr1);
+        let huge_again = pool.acquire(32 * 1024);
+        assert_eq!(huge_again.as_ptr(), huge_ptr);
+
+        // Cap enforcement: releasing 10 buffers into a cap-4 pool retains only 4.
+        pool.release(small_again);
+        pool.release(huge_again);
+        for _ in 0..8 {
+            pool.release(Vec::with_capacity(2048));
+        }
+        assert_eq!(pool.len(), 4);
+    }
+
+    #[test]
+    fn mtu_profile_auto_selection_and_payload_bounds() {
+        // Loopback IPv4 & IPv6
+        assert_eq!(
+            MtuProfile::for_addr("127.0.0.1:9000".parse().unwrap()),
+            MtuProfile::Loopback
+        );
+        assert_eq!(
+            MtuProfile::for_addr("[::1]:9000".parse().unwrap()),
+            MtuProfile::Loopback
+        );
+
+        // RFC1918 private LAN IPv4 & IPv6 ULA / link-local
+        assert_eq!(
+            MtuProfile::for_addr("10.0.1.5:9000".parse().unwrap()),
+            MtuProfile::Lan
+        );
+        assert_eq!(
+            MtuProfile::for_addr("172.16.4.2:9000".parse().unwrap()),
+            MtuProfile::Lan
+        );
+        assert_eq!(
+            MtuProfile::for_addr("192.168.1.42:9000".parse().unwrap()),
+            MtuProfile::Lan
+        );
+        assert_eq!(
+            MtuProfile::for_addr("[fd12:3456:789a::1]:9000".parse().unwrap()),
+            MtuProfile::Lan
+        );
+
+        // Public WAN addresses
+        assert_eq!(
+            MtuProfile::for_addr("1.1.1.1:9000".parse().unwrap()),
+            MtuProfile::Wan
+        );
+        assert_eq!(
+            MtuProfile::for_addr("8.8.8.8:9000".parse().unwrap()),
+            MtuProfile::Wan
+        );
+        assert_eq!(
+            MtuProfile::for_addr("[2606:4700:4700::1111]:9000".parse().unwrap()),
+            MtuProfile::Wan
+        );
+
+        // Payload sizes per OS
+        assert_eq!(MtuProfile::Wan.max_frag_payload(), 1_200);
+        assert_eq!(MtuProfile::Lan.max_frag_payload(), 8_400);
+        #[cfg(target_os = "linux")]
+        assert_eq!(MtuProfile::Loopback.max_frag_payload(), 56_000);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(MtuProfile::Loopback.max_frag_payload(), 8_400);
+    }
+
+    #[tokio::test]
+    async fn session_ticket_roundtrip_reconnect_reuses_keypair_and_seeds_srtt() {
+        let server_kp = Keypair::generate().unwrap();
+        let server_pub = server_kp.public;
+        let server = SxpUdpServer::bind("127.0.0.1:0", server_kp).await.unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let mut ns = MemNamespace::new();
+        ns.insert("/hello", b"resumed-ok".to_vec());
+        let cap = CapToken::mint(NodeId([1u8; 32]), NodeId::ANY, Rights::ALL, 0, 0, "/").unwrap();
+        let session = Arc::new(Mutex::new(Session::new(cap, ns)));
+
+        let server_session = Arc::clone(&session);
+        let server_task = tokio::spawn(async move {
+            let _ = server
+                .serve(move |req, resp| {
+                    let mut s = server_session.lock().unwrap();
+                    s.dispatch(req, resp, 100)
+                })
+                .await;
+        });
+
+        let client1 = SxpUdpClient::connect(addr, server_pub).await.unwrap();
+        assert_eq!(client1.mtu_profile(), MtuProfile::Loopback);
+        client1.set_mtu_profile(MtuProfile::Wan);
+        assert_eq!(client1.mtu_profile(), MtuProfile::Wan);
+
+        let mut ticket = client1.export_ticket();
+        assert_eq!(ticket.remote_addr, addr);
+        assert_eq!(ticket.remote_pubkey, server_pub);
+        assert_eq!(ticket.local_keypair.public, client1.local_public_key());
+
+        // Set a synthetic cached SRTT to verify pre-seeding on reconnect.
+        ticket.srtt_ms = 80.0;
+        drop(client1);
+
+        let client2 = SxpUdpClient::connect_with_ticket(&ticket).await.unwrap();
+        assert_eq!(client2.local_public_key(), ticket.local_keypair.public);
+        // Pre-seeded 80ms blended with ~0.2ms loopback handshake -> ~70ms (not unseeded ~0.2ms).
+        assert!(
+            client2.srtt_ms() > 50.0 && client2.srtt_ms() < 85.0,
+            "expected pre-seeded SRTT near 70ms, got {}",
+            client2.srtt_ms()
+        );
+
+        // Verify live RPC works over the resumed client (including Wan MTU fragmentation).
+        client2.set_mtu_profile(MtuProfile::Wan);
+        let mut req_buf = [0u8; 128];
+        let mut w = FrameWriter::new(&mut req_buf, 0x7777, 1, 0, 0).unwrap();
+        let mut walk_buf = [0u8; 32];
+        let walk_len = WalkReq {
+            new_fid: 1,
+            path: "/hello",
+        }
+        .encode(&mut walk_buf)
+        .unwrap();
+        let mut read_buf = [0u8; ReadReq::ENCODED_LEN];
+        ReadReq {
+            offset: 0,
+            max_len: 32,
+        }
+        .encode(&mut read_buf)
+        .unwrap();
+        w.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+            .unwrap()
+            .push_op(Opcode::Read, 1, Status::Ok, &read_buf)
+            .unwrap()
+            .push_op(Opcode::Clunk, 1, Status::Ok, &[])
+            .unwrap();
+        let req_len = w.finish().unwrap();
+
+        let resp_bytes = client2.send_frame(&req_buf[..req_len]).await.unwrap();
+        let resp = FrameView::parse_and_validate(&resp_bytes).unwrap();
+        let ops: Vec<_> = resp.ops().collect();
+        assert_eq!(ops[1].body, b"resumed-ok");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_resumable_packs_compound_batched_hash_fetch_frames() {
+        use std::sync::atomic::AtomicUsize;
+        use sxp_blob::{verify_blob, MemBlobStore};
+        use sxp_ns::BlobProvider;
+
+        struct StoreProvider(Arc<MemBlobStore>);
+        impl BlobProvider for StoreProvider {
+            fn get_chunk(&self, digest: &[u8; 32], chunk_index: u32) -> Option<(u32, Vec<u8>)> {
+                let c = self.0.get_chunk(digest, chunk_index).ok()?;
+                Some((c.total_chunks, c.data))
+            }
+        }
+
+        // 512 KiB = 8 chunks of 64 KiB.
+        let payload: Vec<u8> = (0usize..(512 * 1024))
+            .map(|i| ((i.wrapping_mul(29).wrapping_add(11)) & 0xff) as u8)
+            .collect();
+        let mut store = MemBlobStore::new();
+        let meta = store.put(&payload);
+        assert_eq!(meta.chunk_count, 8);
+        let shared_store = Arc::new(store);
+
+        let kp = Keypair::generate().unwrap();
+        let pubkey = kp.public;
+        let server = SxpUdpServer::bind("127.0.0.1:0", kp).await.unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let cap = CapToken::mint(NodeId([1u8; 32]), NodeId::ANY, Rights::ALL, 0, 0, "/").unwrap();
+        let session = Arc::new(Mutex::new(
+            Session::new(cap, MemNamespace::new())
+                .with_blob_provider(Box::new(StoreProvider(Arc::clone(&shared_store)))),
+        ));
+        let frame_count = Arc::new(AtomicUsize::new(0));
+        let server_frames = Arc::clone(&frame_count);
+
+        let handle = tokio::spawn(async move {
+            let _ = server
+                .serve(move |req, resp| {
+                    server_frames.fetch_add(1, Ordering::SeqCst);
+                    let mut s = session.lock().unwrap();
+                    s.dispatch(req, resp, 100)
+                })
+                .await;
+        });
+
+        let client = Arc::new(SxpUdpClient::connect(addr, pubkey).await.unwrap());
+        let downloaded = fetch_blob_resumable(&[client], meta.root_hash, 4, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(downloaded, payload);
+        assert!(verify_blob(&meta.root_hash, &downloaded));
+
+        // 1 probe frame (chunk 0) + 2 compound batched frames (chunks 1..=4, 5..=7) = 3 frames total!
+        let total_frames = frame_count.load(Ordering::SeqCst);
+        assert!(
+            total_frames <= 4,
+            "expected compound batched HashFetch to use <= 4 frames for 8 chunks, got {total_frames}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_udp_two_hop_onion_circuit_executes_walk_read_clunk() {
+        use sxp_wire::payload::{ReadReq, WalkReq};
+
+        // Relay server (never sees the SXP payload, only forwards to exit)
+        let relay_kp = Keypair::generate().unwrap();
+        let relay_pub = relay_kp.public;
+        let relay_server = SxpUdpServer::bind("127.0.0.1:0", relay_kp).await.unwrap();
+        let relay_addr = relay_server.local_addr().unwrap();
+        let relay_handle = tokio::spawn(async move {
+            let _ = relay_server
+                .serve(|_req, _resp| Err(WireError::BufferTooSmall))
+                .await;
+        });
+
+        // Exit server with a real MemNamespace
+        let exit_kp = Keypair::generate().unwrap();
+        let exit_pub = exit_kp.public;
+        let exit_server = SxpUdpServer::bind("127.0.0.1:0", exit_kp).await.unwrap();
+        let exit_addr = exit_server.local_addr().unwrap();
+
+        let mut ns = MemNamespace::new();
+        ns.insert("/secret/msg", b"hello-over-2-hop-onion".to_vec());
+        let cap = CapToken::mint(NodeId([7u8; 32]), NodeId::ANY, Rights::ALL, 0, 0, "/").unwrap();
+        let session = Arc::new(Mutex::new(Session::new(cap, ns)));
+        let exit_handle = tokio::spawn(async move {
+            let _ = exit_server
+                .serve(move |req, resp| {
+                    let mut s = session.lock().unwrap();
+                    s.dispatch(req, resp, 100)
+                })
+                .await;
+        });
+
+        // Build a real SXP compound Walk + Read + Clunk request frame
+        let mut req_buf = [0u8; 256];
+        let mut walk_buf = [0u8; 64];
+        let walk_len = WalkReq {
+            new_fid: 1,
+            path: "/secret/msg",
+        }
+        .encode(&mut walk_buf)
+        .unwrap();
+        let mut read_buf = [0u8; ReadReq::ENCODED_LEN];
+        ReadReq {
+            offset: 0,
+            max_len: 1024,
+        }
+        .encode(&mut read_buf)
+        .unwrap();
+        let mut fw = FrameWriter::new(&mut req_buf, 1, 42, 0, 0).unwrap();
+        fw.push_op(Opcode::Walk, 0, Status::Ok, &walk_buf[..walk_len])
+            .unwrap()
+            .push_op(Opcode::Read, 1, Status::Ok, &read_buf)
+            .unwrap()
+            .push_op(Opcode::Clunk, 1, Status::Ok, &[])
+            .unwrap();
+        let req_len = fw.finish().unwrap();
+
+        let hops = vec![
+            onion::OnionHop {
+                addr: relay_addr,
+                noise_pubkey: relay_pub,
+            },
+            onion::OnionHop {
+                addr: exit_addr,
+                noise_pubkey: exit_pub,
+            },
+        ];
+
+        let resp_bytes = onion::send_via_onion(&hops, &req_buf[..req_len])
+            .await
+            .unwrap();
+        let view = FrameView::parse_and_validate(&resp_bytes).unwrap();
+        let ops: Vec<_> = view.ops().collect();
+        assert_eq!(ops.len(), 3);
+        assert_eq!(Status::from_u16(ops[0].header.status), Status::Ok);
+        assert_eq!(Status::from_u16(ops[1].header.status), Status::Ok);
+        assert_eq!(ops[1].body, b"hello-over-2-hop-onion");
+
+        relay_handle.abort();
+        exit_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_udp_stun_query_returns_verified_observed_addr() {
+        let kp = Keypair::generate().unwrap();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x55u8; 32]);
+        let expected_node_id = signing_key.verifying_key().to_bytes();
+
+        let server = SxpUdpServer::bind("127.0.0.1:0", kp)
+            .await
+            .unwrap()
+            .with_signing_key(signing_key);
+        let server_addr = server.local_addr().unwrap();
+
+        let handle = tokio::spawn(async move {
+            let _ = server
+                .serve(|_req, _resp| Err(WireError::BufferTooSmall))
+                .await;
+        });
+
+        let stun = nat::query_stun(server_addr).await.unwrap();
+        assert_eq!(stun.responder_node_id, expected_node_id);
+        assert_eq!(stun.observed_addr.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        assert_ne!(stun.observed_addr.port(), 0);
+
+        handle.abort();
     }
 }
