@@ -24,6 +24,7 @@ pub mod discovery;
 pub mod gossip;
 pub mod nat;
 pub mod onion;
+pub mod ratelimit;
 pub mod swarm;
 
 /// Noise protocol pattern used by SXP UDP transport.
@@ -838,6 +839,7 @@ pub struct SxpUdpServer {
     peer_registry: Arc<Mutex<HashMap<SocketAddr, PeerTx>>>,
     pool: BufferPool,
     signing_key: Option<Arc<ed25519_dalek::SigningKey>>,
+    rate_limiter: Option<ratelimit::RateLimiter>,
 }
 
 impl SxpUdpServer {
@@ -856,6 +858,7 @@ impl SxpUdpServer {
             peer_registry: Arc::new(Mutex::new(HashMap::new())),
             pool: BufferPool::default(),
             signing_key: None,
+            rate_limiter: None,
         }
     }
 
@@ -863,6 +866,13 @@ impl SxpUdpServer {
     /// responds to authenticated `X9NP` STUN reflexive-address queries on the same UDP socket.
     pub fn with_signing_key(mut self, key: ed25519_dalek::SigningKey) -> Self {
         self.signing_key = Some(Arc::new(key));
+        self
+    }
+
+    /// Attach a per-IP token-bucket [`ratelimit::RateLimiter`] to drop flood packets
+    /// immediately after `recv_from`, before any Noise cryptography or heap allocation.
+    pub fn with_rate_limiter(mut self, limiter: ratelimit::RateLimiter) -> Self {
+        self.rate_limiter = Some(limiter);
         self
     }
 
@@ -908,6 +918,11 @@ impl SxpUdpServer {
             let (n, peer_addr) = self.socket.recv_from(&mut rx_buf.buf).await?;
             if n == 0 {
                 continue;
+            }
+            if let Some(ref limiter) = self.rate_limiter {
+                if !limiter.allow(peer_addr.ip()) {
+                    continue;
+                }
             }
             let pkt = &rx_buf.buf[..n];
 

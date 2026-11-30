@@ -215,6 +215,25 @@ Open `http://localhost:5173` while `x9d` is running on `127.0.0.1:7980`, or visi
 
 ---
 
+## Polyglot SDKs, Reference Apps & Public Seed Docker
+
+- **Python SDK ([sdk/python/](./sdk/python/README.md)):** Zero-dependency Python 3.9+ `SXP9` wire codec, `FLAG_COMPRESSED` LZ decoder, 64B `NodeStat`, hybrid URIs, and `X9BridgeClient` with BLAKE3 `ETag`/`304` caching (`python3 -m unittest discover -s sdk/python`).
+- **TypeScript / Node SDK ([sdk/ts/](./sdk/ts/README.md)):** Zero-dependency ESM `@x9/client` with TypeScript `.d.ts` declarations and pipelined `X9WsClient` (`node --test sdk/ts/test.mjs`).
+- **Zero-JS Reference Apps (`crates/x9-sdk/examples/`):**
+  ```bash
+  cargo run -p x9-sdk --example x9_chat       # Encrypted CRDT multiplayer chat
+  cargo run -p x9-sdk --example x9_paste      # BLAKE3 content-addressed pastebin
+  cargo run -p x9-sdk --example x9_ai_worker  # Distributed AI inference queue
+  cargo run -p x9-sdk --example collab_board  # 2-node CRDT state convergence
+  ```
+- **Hardened Public Seed Node (Docker + Per-IP Rate Limiter):**
+  ```bash
+  docker compose -f deploy/docker-compose.seed.yml up -d
+  # Or run directly: x9d --name public-seed --public-seed --http-bridge 0.0.0.0:7980
+  ```
+
+---
+
 ## Documentation
 
 - [Fleet Deployment Kit (systemd & launchd)](./deploy/README.md)

@@ -29,6 +29,7 @@ use sxp_ns::{
 };
 use sxp_transport::discovery::{spawn_discovery, PeerBeacon, DEFAULT_MAX_SKEW_SECS};
 use sxp_transport::gossip::{decode_and_verify_peer_table, encode_peer_table, PeerEntry};
+use sxp_transport::ratelimit::RateLimiter;
 use sxp_transport::{encode_hex, parse_pubkey_hex, Keypair, PushHandle, SxpUdpClient, SxpUdpServer};
 use sxp_ui::{style, UiBuilder, UiKind, NO_NODE};
 use sxp_wasm::{run_edge_wasm, WasmError, DEFAULT_EDGE_FUEL_LIMIT};
@@ -556,6 +557,10 @@ struct Cli {
     /// Restrict new sessions to READ|STREAM until Attach presents a validly signed CapToken
     #[arg(long, default_value_t = false)]
     strict_caps: bool,
+
+    /// Run as a hardened public seed node (enables strict read-only caps + 200 pkt/s per-IP UDP rate limit)
+    #[arg(long, default_value_t = false)]
+    public_seed: bool,
 
     /// Optional read-only HTTP/1.1 -> X9 bridge bind address (e.g. 127.0.0.1:7980)
     #[arg(long, value_name = "ADDR")]
@@ -2456,7 +2461,7 @@ fn build_dashboard_ui(node_name: &str) -> Vec<u8> {
         NO_NODE,
         UiKind::StackV,
         style::FILL,
-        &format!("Lugosi Node :: {node_name}"),
+        &format!("X9 Node :: {node_name}"),
         "",
         0,
     );
@@ -3762,7 +3767,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let blobs_dir = cli.data_dir.join("blobs");
     let mut disk_store = DiskBlobStore::open(&blobs_dir)?;
     let welcome_readme = format!(
-        "# Welcome to Lugosi SXP Node `{node_name}`\n\n\
+        "# Welcome to X9 Node `{node_name}`\n\n\
          This immutable blob is served via BLAKE3 content-addressed `HashFetch`/`HashChunk`.\n\
          NodeId: {}\n",
         encode_hex(&node_id.0)
@@ -3787,9 +3792,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let blob_writer = StreamingDiskBlobWriter::new(Arc::clone(&blobs), ns.clone());
 
-    let udp_server = SxpUdpServer::bind(&cli.udp_bind, noise_kp.clone())
+    let strict_caps = cli.strict_caps || cli.public_seed;
+
+    let mut udp_server = SxpUdpServer::bind(&cli.udp_bind, noise_kp.clone())
         .await?
         .with_signing_key(signing_key.clone());
+    if cli.public_seed {
+        udp_server = udp_server.with_rate_limiter(RateLimiter::new(200.0, 400.0, 16_384));
+    }
     let udp_addr = udp_server.local_addr()?;
     let udp_push = udp_server.push_handle();
     let ws_listener = TcpListener::bind(&cli.ws_bind).await?;
@@ -3957,12 +3967,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!(
         "  Strict Caps : {}",
-        if cli.strict_caps {
+        if strict_caps {
             "enabled (READ|STREAM until Attach)"
         } else {
             "disabled (default ALL)"
         }
     );
+    if cli.public_seed {
+        println!("  Public Seed : enabled (read-only + 200 pkt/s per-IP rate limit)");
+    }
     println!("  Welcome Blob: {readme_uri}");
     println!("  Wasm Applet : {}", seeded.wasm_uri);
     for spec in &mount_specs {
@@ -3992,7 +4005,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         blobs: Arc::clone(&blobs),
         blob_writer,
         revocations,
-        strict_caps: cli.strict_caps,
+        strict_caps,
         ws_stats: Arc::clone(&ws_stats),
     };
     let udp_session = Arc::new(Mutex::new(make_session(&session_deps)));
@@ -4183,7 +4196,7 @@ mod tests {
         let view = UiTreeView::parse(&bytes).unwrap();
         assert!(view.node_count() >= 10);
         let root = view.node(0).unwrap();
-        assert_eq!(view.label(&root), "Lugosi Node :: test-node");
+        assert_eq!(view.label(&root), "X9 Node :: test-node");
     }
 
     #[test]
@@ -4818,16 +4831,19 @@ mod tests {
             "8888",
             "--no-discover",
             "--strict-caps",
+            "--public-seed",
         ])
         .unwrap();
         assert_eq!(cli.discover_port, 8888);
         assert!(cli.no_discover);
         assert!(cli.strict_caps);
+        assert!(cli.public_seed);
 
         let defaults = Cli::try_parse_from(["lugosid"]).unwrap();
         assert_eq!(defaults.discover_port, 7977);
         assert!(!defaults.no_discover);
         assert!(!defaults.strict_caps);
+        assert!(!defaults.public_seed);
     }
 
     #[test]

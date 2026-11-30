@@ -1,0 +1,25 @@
+{
+  "name": "@x9/client",
+  "version": "0.1.0",
+  "description": "Zero-dependency ESM + TypeScript SDK for the X9 (SXP9) binary wire protocol and WebSocket gateway",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}

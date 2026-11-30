@@ -1,0 +1,29 @@
+services:
+  x9-public-seed:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: x9-public-seed
+    restart: unless-stopped
+    ports:
+      - "7978:7978/udp"
+      - "7977:7977/udp"
+      - "7979:7979/tcp"
+      - "7980:7980/tcp"
+    command:
+      - "--name"
+      - "public-seed"
+      - "--public-seed"
+      - "--data-dir"
+      - "/var/lib/x9"
+      - "--udp-bind"
+      - "0.0.0.0:7978"
+      - "--ws-bind"
+      - "0.0.0.0:7979"
+      - "--http-bridge"
+      - "0.0.0.0:7980"
+    volumes:
+      - x9-seed-data:/var/lib/x9
+
+volumes:
+  x9-seed-data:
