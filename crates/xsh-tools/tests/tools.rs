@@ -226,3 +226,54 @@ fn udp_survives_lost_datagrams_and_a_change_of_address() {
     assert!(child.wait().unwrap().success());
     assert!(back == data, "{} bytes came back of {}", back.len(), data.len());
 }
+
+#[test]
+fn a_grant_lets_an_unlisted_key_in_and_cannot_be_widened() {
+    let b = bench("grant");
+    // The listed client's key is made a root: its grants are honoured.
+    let root = line_of(xsh(&b.dir).arg("fingerprint").output().unwrap());
+    std::fs::write(b.dir.join("roots"), format!("{root} the owner\n")).unwrap();
+    let (guest, friend) = (b.dir.join("guest"), b.dir.join("friend"));
+    let guest_key = line_of(xsh(&guest).arg("keygen").output().unwrap());
+    let friend_key = line_of(xsh(&friend).arg("keygen").output().unwrap());
+    let file = |name: &str| b.dir.join(name).to_str().unwrap().to_string();
+    let run = |home: &Path, udp: bool, grant: Option<&str>| {
+        let mut c = xsh(home);
+        if udp {
+            c.arg("-u");
+        }
+        if let Some(g) = grant {
+            c.args(["-g", g]);
+        }
+        c.args(["-p", &b.port, "-k", &b.server_key, "127.0.0.1", "echo", "inside"]).stdin(Stdio::null()).output().unwrap()
+    };
+
+    // Without a grant the guest gets a session but may open nothing.
+    let out = run(&guest, false, None);
+    assert_eq!(out.status.code(), Some(255));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs a grant"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // The owner writes a grant the guest may hand on; it works over TCP and UDP.
+    line_of(xsh(&b.dir).args(["grant", "--to", &guest_key, "--ops", "xg", "--hours", "2", "--out", &file("guest.grant")]).output().unwrap());
+    for udp in [false, true] {
+        let out = run(&guest, udp, Some(&file("guest.grant")));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "inside\n", "udp={udp} {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // It is for the guest's key only.
+    let out = run(&friend, false, Some(&file("guest.grant")));
+    assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("needs a grant"));
+
+    // The guest hands a shorter one to a friend, who gets in with it.
+    line_of(xsh(&guest).args(["grant", "--from", &file("guest.grant"), "--to", &friend_key, "--hours", "1", "--out", &file("friend.grant")]).output().unwrap());
+    let out = run(&friend, false, Some(&file("friend.grant")));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "inside\n", "{}", String::from_utf8_lossy(&out.stderr));
+    // The friend's grant has no g, and the guest cannot make one that lasts longer than its own.
+    let out = xsh(&friend).args(["grant", "--from", &file("friend.grant"), "--to", &guest_key, "--out", &file("no.grant")]).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("may not be handed on"));
+    let out = xsh(&guest).args(["grant", "--from", &file("guest.grant"), "--to", &friend_key, "--hours", "3", "--out", &file("no.grant")]).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("more than the grant you hold"));
+    // A grant signed by a key that is not a root is worth nothing.
+    line_of(xsh(&friend).args(["grant", "--to", &guest_key, "--out", &file("self.grant")]).output().unwrap());
+    let out = run(&guest, false, Some(&file("self.grant")));
+    assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("needs a grant"));
+}

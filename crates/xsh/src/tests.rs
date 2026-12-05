@@ -370,5 +370,105 @@ mod datagram {
         assert!(c.receive(&ack[0]).unwrap().payloads.is_empty());
         assert!(c.can_send());
         assert!(s.receive(&[1, 2, 3]).is_err() && s.receive(&[0, 1, 0, 1, 9]).is_err());
+
+        // A payload too large for a datagram crosses in parts, even out of order.
+        let big: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        let chunks: Vec<&[u8]> = big.chunks(1100).collect();
+        let mut parts: Vec<_> = chunks.iter().enumerate().map(|(i, part)| c.send_part(part, i + 1 < chunks.len(), 2000)).collect();
+        let after = c.send_now(b"after", 2000);
+        parts.swap(0, 3);
+        let mut got = Vec::new();
+        for d in sent[1..].iter().chain(&parts).chain([&after]) {
+            got.extend(s.receive(d).unwrap().payloads);
+        }
+        assert_eq!(got.len(), SEND_WINDOW - 1 + 2);
+        assert!(got[SEND_WINDOW - 1] == big && got[SEND_WINDOW] == b"after");
+    }
+}
+
+mod grant {
+    use super::{identity, rng};
+    use crate::grant::*;
+
+    #[test]
+    fn letters_and_paths() {
+        assert_eq!(Ops::from_letters("rwx"), Some(Ops::READ.with(Ops::WRITE).with(Ops::EXEC)));
+        assert_eq!(Ops::from_letters("rq"), None);
+        assert_eq!(Ops(0x7f).letters(), "rwcdsxg");
+        assert!(within("/a/b", "/a") && within("/a", "/a") && within("/x", "/"));
+        assert!(!within("/ab", "/a") && !within("/", "/a"));
+    }
+
+    #[test]
+    fn a_grant_can_be_handed_on_only_narrower() {
+        let (root, alice, bob, eve) = (identity(1), identity(2), identity(3), identity(4));
+        let (a, b, e) = (alice.public().fingerprint(), bob.public().fingerprint(), eve.public().fingerprint());
+        let roots = [root.public().fingerprint()];
+        let mut r = rng(7);
+        let all = Ops::READ.with(Ops::WRITE).with(Ops::EXEC).with(Ops::DELEGATE);
+        let g = Grant::issue(&root, &a, all, 2000, "/srv", &mut r).unwrap();
+        let allowed = g.verify(&roots, &a, 1000).unwrap();
+        assert!(allowed.allows("/srv/site/index.html", Ops::WRITE, 1000));
+        assert!(!allowed.allows("/etc/passwd", Ops::READ, 1000), "outside the path");
+        assert!(!allowed.allows("/srv/../etc", Ops::READ, 1000));
+        assert!(!allowed.allows("/srv/x", Ops::DELETE, 1000), "a right it does not have");
+        assert!(!allowed.allows("/srv/x", Ops::READ, 2001), "after its end");
+        assert_eq!(g.verify(&roots, &a, 2001), Err(GrantError::Expired));
+        assert_eq!(g.verify(&roots, &b, 1000), Err(GrantError::NotYours));
+        assert_eq!(g.verify(&[e], &a, 1000), Err(GrantError::UnknownRoot));
+
+        // Alice passes read-only access to one folder to Bob for a shorter time.
+        let for_bob = g.hand_on(&alice, &b, Ops::READ, 1500, "/srv/site", &mut r).unwrap();
+        let bytes = for_bob.encode();
+        let back = Grant::decode(&bytes).unwrap();
+        assert_eq!(back, for_bob);
+        assert_eq!(back.holder(), Some(&b));
+        let allowed = back.verify(&roots, &b, 1000).unwrap();
+        assert!(allowed.allows("/srv/site/a", Ops::READ, 1000) && !allowed.allows("/srv/other", Ops::READ, 1000));
+        assert_eq!(back.verify(&roots, &b, 1600), Err(GrantError::Expired));
+        assert_eq!(back.verify(&roots, &a, 1000), Err(GrantError::NotYours));
+
+        // Nothing wider can be made.
+        assert_eq!(g.hand_on(&alice, &b, all.with(Ops::DELETE), 1500, "/srv", &mut r), Err(GrantError::Widened));
+        assert_eq!(g.hand_on(&alice, &b, Ops::READ, 1500, "/", &mut r), Err(GrantError::Widened));
+        assert_eq!(g.hand_on(&alice, &b, Ops::READ, 0, "/srv", &mut r), Err(GrantError::Widened));
+        assert_eq!(g.hand_on(&alice, &b, Ops::READ, 2001, "/srv", &mut r), Err(GrantError::Widened));
+        assert_eq!(g.hand_on(&alice, &b, Ops::READ, 1500, "/srv/../etc", &mut r), Err(GrantError::BadPath));
+        // Bob's read-only link has no right to hand on.
+        assert_eq!(for_bob.hand_on(&bob, &e, Ops::READ, 1500, "/srv/site", &mut r), Err(GrantError::MayNotDelegate));
+        // Eve does not hold the grant, so a link she adds does not chain.
+        let stolen = g.hand_on(&eve, &e, Ops::READ, 1500, "/srv", &mut r).unwrap();
+        assert_eq!(stolen.verify(&roots, &e, 1000), Err(GrantError::BrokenChain));
+    }
+
+    #[test]
+    fn changed_or_cut_grants_are_refused() {
+        let (root, alice, bob) = (identity(1), identity(2), identity(3));
+        let roots = [root.public().fingerprint()];
+        let (a, b) = (alice.public().fingerprint(), bob.public().fingerprint());
+        let mut r = rng(8);
+        let g = Grant::issue(&root, &a, Ops::READ.with(Ops::DELEGATE), 0, "/srv", &mut r).unwrap();
+        let g = g.hand_on(&alice, &b, Ops::READ, 0, "/srv/a", &mut r).unwrap();
+        let bytes = g.encode();
+        assert!(g.verify(&roots, &b, 5).is_ok());
+        let link = 2624 + 48 + 2 + 8 + 2 + "/srv".len() + 4691;
+        // The ops of the first link, its path, a signature byte, and the second link's path.
+        for at in [1 + 2624 + 48 + 1, 1 + 2624 + 48 + 2 + 8 + 3, 1 + link - 9, 1 + link + 2624 + 48 + 2 + 8 + 4] {
+            let mut bad = bytes.clone();
+            bad[at] ^= 1;
+            let verdict = Grant::decode(&bad).and_then(|g| g.verify(&roots, &b, 5));
+            assert!(verdict.is_err(), "byte {at} was changed and the grant still passed");
+        }
+        // The second link alone, presented as if it were a root grant.
+        let mut alone = alloc::vec![1u8];
+        alone.extend_from_slice(&bytes[1 + link..]);
+        assert_eq!(Grant::decode(&alone).unwrap().verify(&[a], &b, 5), Err(GrantError::Signature), "a link is tied to the one before it");
+        assert_eq!(Grant::decode(&bytes[..bytes.len() - 1]), Err(GrantError::Malformed));
+        assert_eq!(Grant::decode(&[]), Err(GrantError::Malformed));
+        assert_eq!(Grant::decode(&[0]), Err(GrantError::Malformed));
+        assert_eq!(Grant::decode(&[9]), Err(GrantError::TooLong));
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(Grant::decode(&longer), Err(GrantError::Malformed));
     }
 }

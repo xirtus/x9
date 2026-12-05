@@ -133,9 +133,36 @@ Stream kinds: 1 terminal, 2 command, 3 RPC to a named service, 4 an X9 (SXP) ses
 under the session's capabilities. Marks: 1 prompt, 2 run (the command), 3 done (its
 status), 4 folder, 5 title.
 
-**Delegate** replaces agent forwarding. Instead of letting the far host use every key
-the user has, the client hands it one capability token that is narrower than its own
-and expires, good only for what that stream needs.
+**Delegate** carries a grant for a stream.
+
+## Grants
+
+A grant (`xsh::grant`) is signed permission that can be handed on, narrower each time.
+It replaces agent forwarding and shared accounts: to let someone or something in,
+hand over a grant for exactly what is needed, for as long as it is needed. Nothing is
+edited on the server and nothing has to be taken back.
+
+A grant is a chain of up to 8 links:
+
+```text
+issuer identity (2624) | subject fingerprint (48) | ops (2) | ends (8) | path length (2) | path | signature (4691)
+```
+
+* The first link is signed by a **root**: a key the server lists as trusted to issue
+  grants. Each later link is signed by the key the link before it names.
+* A link may only narrow the one before it: no added ops, a path inside the earlier
+  path, an end no later. Handing on needs the `g` op.
+* Each signature (Ed25519 and ML-DSA-87) covers `"xsh1 grant"`, the SHA-384 of the
+  whole link before it, and the link's own fields, so links cannot be cut out and
+  reused.
+* The last link must name the key that proved itself in the handshake, so a copied
+  grant is useless to anyone else.
+* Ops use X9's bits and letters: `r` read, `w` write, `c` create, `d` delete,
+  `s` stream, `x` run programs, `g` hand on. Ends are Unix seconds; 0 is no end.
+
+A client presents a grant with a Delegate frame naming the stream it is about to
+open. Over UDP a grant is larger than a datagram, so the dependable layer sends such
+payloads in parts (`kind` 2 means more follows).
 
 ## The tools
 
@@ -152,6 +179,16 @@ client$ xsh server.example uname -a # one command, with its output and exit stat
 client$ xsh -u server.example       # over UDP: survives a change of network and sleep
 ```
 
+Letting someone in for a day without touching the server, once your own fingerprint
+is in the server's `~/.xsh/roots`:
+
+```text
+you$    xsh grant --to xsh-sha384:... --hours 24 --out guest.grant
+guest$  xsh -g guest.grant server.example
+```
+
+`--ops xg` lets the guest hand part of it on with `xsh grant --from guest.grant`.
+
 The first visit shows the server's fingerprint and asks before anything about the
 client is sent; after a yes it is kept in `~/.xsh/known_servers`, and a server that
 later shows another identity is refused. Scripts pass the fingerprint with `-k`.
@@ -163,11 +200,11 @@ as. In a shell, Enter then `~` then `.` leaves at once.
 Done: the protocol core with tests (handshake, tamper checks, records, replay, rekey,
 frames, pieces, dependable delivery over a network that loses, repeats and shuffles);
 `xsh` and `xshd` over TCP and UDP with terminals, commands, window resizing, exit
-status and key pinning, tested end to end on Linux, including a UDP session through
+status, key pinning and grants, tested end to end on Linux, including a UDP session through
 a network that loses one datagram in six and changes the client's address half-way.
 
 Not yet: the tools have not been run on macOS or Windows; no congestion control over
-UDP beyond a fixed window of 256 payloads; X9 streams wired to `sxp-ns`; capability
-tokens signed with Ed25519 + ML-DSA-87 and the Delegate frame's use; shell marks from
-a shell that sends them; per-stream credit; an independent security review before
+UDP beyond a fixed window of 256 payloads; X9 file streams wired to `sxp-ns` (grants already carry paths and file ops for
+them; the tools so far only check `x` on `/`); no way yet to revoke a grant before it
+ends; shell marks from a shell that sends them; per-stream credit; an independent security review before
 anyone relies on it.

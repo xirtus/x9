@@ -21,6 +21,7 @@ extern crate alloc;
 
 pub mod datagram;
 pub mod frame;
+pub mod grant;
 pub mod handshake;
 pub mod keys;
 pub mod record;
