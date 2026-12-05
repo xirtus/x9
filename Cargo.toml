@@ -16,6 +16,7 @@ members = [
     "crates/sxp-cli",
     "crates/sxp-bench",
     "crates/xsh",
+    "crates/xsh-tools",
 ]
 
 [workspace.package]

@@ -120,11 +120,35 @@ status), 4 folder, 5 title.
 the user has, the client hands it one capability token that is narrower than its own
 and expires, good only for what that stream needs.
 
+## The tools
+
+`crates/xsh-tools` builds `xsh` (client) and `xshd` (server) for Linux, macOS and
+Windows. They carry xsh over TCP, port 9022 by default.
+
+```text
+server$ xshd keygen                 # prints the server's fingerprint
+client$ xsh keygen                  # prints your fingerprint
+server$ echo "xsh-sha384:... alice's laptop" >> ~/.xsh/authorized
+server$ xshd
+client$ xsh server.example          # a shell
+client$ xsh server.example uname -a # one command, with its output and exit status
+```
+
+The first visit shows the server's fingerprint and asks before anything about the
+client is sent; after a yes it is kept in `~/.xsh/known_servers`, and a server that
+later shows another identity is refused. Scripts pass the fingerprint with `-k`.
+Keys live in `~/.xsh` (or `XSH_HOME`). A client gets a shell as the user `xshd` runs
+as.
+
 ## Status
 
 Done: the protocol core with tests (handshake, tamper checks, records, replay, rekey,
-frames).
+frames); `xsh` and `xshd` over TCP with terminals, commands, window resizing, exit
+status and key pinning, tested end to end on Linux.
 
-Next: the `xsh` and `xshd` tools; a UDP transport with roaming and resend; X9 streams
-wired to `sxp-ns`; capability tokens signed with Ed25519 + ML-DSA-87; an independent
-security review before anyone relies on it.
+Not yet: the tools have not been run on macOS or Windows; a UDP transport with
+roaming and resend (the record layer is ready for it, the TCP tools do not roam);
+X9 streams wired to `sxp-ns`; capability tokens signed with Ed25519 + ML-DSA-87 and
+the Delegate frame's use; shell marks from a shell that sends them; per-stream credit
+(TCP's own back-pressure stands in); an independent security review before anyone
+relies on it.

@@ -1,0 +1,23 @@
+[package]
+name = "xsh-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "xsh and xshd: the X9 secure shell client and server for Linux, macOS and Windows."
+
+[[bin]]
+name = "xsh"
+path = "src/xsh.rs"
+
+[[bin]]
+name = "xshd"
+path = "src/xshd.rs"
+
+[dependencies]
+xsh = { path = "../xsh" }
+getrandom = "0.2"
+portable-pty = "0.9"
+crossterm = { version = "0.28", default-features = false, features = ["events"] }
+
+[dev-dependencies]
+portable-pty = "0.9"
