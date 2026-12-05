@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 
+pub mod datagram;
 pub mod frame;
 pub mod handshake;
 pub mod keys;

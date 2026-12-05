@@ -5,14 +5,15 @@ use common::{fail, home, keygen, load_identity, random, read_message, write_mess
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+use xsh::datagram::{as_record, pieces, Assembler, BYTES_BEFORE_ANSWER};
 use xsh::handshake::REFUSED_UNKNOWN_KEY;
 use xsh::keys::parse_fingerprint;
-use xsh::{Fingerprint, Frame, Identity, Kind, ServerHandshake};
+use xsh::{Fingerprint, Frame, Identity, Kind, ServerHandshake, Session};
 
 const HELP: &str = "xshd: the xsh server
 
@@ -20,7 +21,7 @@ const HELP: &str = "xshd: the xsh server
   xshd fingerprint            show the fingerprint again
   xshd [options]              serve
 
-  --listen ADDRESS:PORT       where to listen (default 0.0.0.0:9022)
+  --listen ADDRESS:PORT       where to listen, on TCP and UDP (default 0.0.0.0:9022)
   --identity FILE             this server's identity (default ~/.xsh/server_identity)
   --authorized FILE           who may connect (default ~/.xsh/authorized)
 
@@ -101,6 +102,78 @@ fn run_terminal(link: &Arc<Link>, stream: u32, term: &str, cols: u16, rows: u16)
     Ok(Running { input: Some(input), terminal: Some(pair.master), killer: Box::new(move || drop(killer.kill())) })
 }
 
+/// The programs one session runs, and what its frames do to them.
+#[derive(Default)]
+struct Streams {
+    running: HashMap<u32, Running>,
+}
+
+impl Drop for Streams {
+    fn drop(&mut self) {
+        for r in self.running.values_mut() {
+            (r.killer)();
+        }
+    }
+}
+
+impl Streams {
+    /// Acts on one frame. False when the client said goodbye.
+    fn handle(&mut self, frame: Frame, link: &Arc<Link>) -> std::io::Result<bool> {
+        let running = &mut self.running;
+        match frame {
+            Frame::Open { stream, kind, arg, cols, rows } => {
+                let started = if stream % 2 == 0 || running.contains_key(&stream) {
+                    Err("stream number is not free".to_string())
+                } else {
+                    match kind {
+                        Kind::Command => run_command(link, stream, &arg),
+                        Kind::Terminal => run_terminal(link, stream, &arg, cols, rows),
+                        _ => Err("this server does not offer that kind of stream yet".to_string()),
+                    }
+                };
+                match started {
+                    Ok(r) => {
+                        link.send_now(&[Frame::Accept { stream }])?;
+                        running.insert(stream, r);
+                    }
+                    Err(reason) => link.send_now(&[Frame::Refuse { stream, reason }])?,
+                }
+            }
+            Frame::Data { stream, bytes, .. } => {
+                if let Some(input) = running.get_mut(&stream).and_then(|r| r.input.as_mut()) {
+                    let _ = input.write_all(&bytes).and_then(|_| input.flush());
+                }
+            }
+            Frame::End { stream } => {
+                if let Some(r) = running.get_mut(&stream) {
+                    match &r.terminal {
+                        // A terminal has no end of input; its shell gets the end-of-file key.
+                        Some(_) => drop(r.input.as_mut().map(|i| i.write_all(&[4]))),
+                        None => r.input = None,
+                    }
+                }
+            }
+            Frame::Resize { stream, cols, rows } => {
+                if let Some(t) = running.get(&stream).and_then(|r| r.terminal.as_ref()) {
+                    let _ = t.resize(PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 });
+                }
+            }
+            Frame::Signal { stream, name } => {
+                if let Some(r) = running.get_mut(&stream) {
+                    match (&r.terminal, name.as_str()) {
+                        (Some(_), "INT") => drop(r.input.as_mut().map(|i| i.write_all(&[3]))),
+                        _ => (r.killer)(),
+                    }
+                }
+            }
+            Frame::Ping { number } => link.send_now(&[Frame::Pong { number }])?,
+            Frame::Bye { .. } => return Ok(false),
+            _ => {}
+        }
+        Ok(true)
+    }
+}
+
 fn serve(mut sock: TcpStream, me: &Identity, authorized: &Path) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let proto = |e: xsh::Error| e.to_string();
@@ -124,71 +197,177 @@ fn serve(mut sock: TcpStream, me: &Identity, authorized: &Path) -> Result<(), St
     eprintln!("xshd: {peer} is {}", client.fingerprint_text());
 
     let link = Arc::new(Link::new(session, &sock).map_err(io)?);
-    let mut running: HashMap<u32, Running> = HashMap::new();
+    let mut streams = Streams::default();
     let result = (|| -> Result<(), String> {
         loop {
             let Ok(frames) = link.receive(&mut sock) else { return Ok(()) };
             for frame in frames {
-                match frame {
-                    Frame::Open { stream, kind, arg, cols, rows } => {
-                        let started = if stream % 2 == 0 || running.contains_key(&stream) {
-                            Err("stream number is not free".to_string())
-                        } else {
-                            match kind {
-                                Kind::Command => run_command(&link, stream, &arg),
-                                Kind::Terminal => run_terminal(&link, stream, &arg, cols, rows),
-                                _ => Err("this server does not offer that kind of stream yet".to_string()),
-                            }
-                        };
-                        match started {
-                            Ok(r) => {
-                                // The accept goes out before the program's first output.
-                                link.send(&[Frame::Accept { stream }]).map_err(io)?;
-                                running.insert(stream, r);
-                            }
-                            Err(reason) => link.send(&[Frame::Refuse { stream, reason }]).map_err(io)?,
-                        }
-                    }
-                    Frame::Data { stream, bytes, .. } => {
-                        if let Some(input) = running.get_mut(&stream).and_then(|r| r.input.as_mut()) {
-                            let _ = input.write_all(&bytes).and_then(|_| input.flush());
-                        }
-                    }
-                    Frame::End { stream } => {
-                        if let Some(r) = running.get_mut(&stream) {
-                            match &r.terminal {
-                                // A terminal has no end of input; its shell gets the end-of-file key.
-                                Some(_) => drop(r.input.as_mut().map(|i| i.write_all(&[4]))),
-                                None => r.input = None,
-                            }
-                        }
-                    }
-                    Frame::Resize { stream, cols, rows } => {
-                        if let Some(t) = running.get(&stream).and_then(|r| r.terminal.as_ref()) {
-                            let _ = t.resize(PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 });
-                        }
-                    }
-                    Frame::Signal { stream, name } => {
-                        if let Some(r) = running.get_mut(&stream) {
-                            match (&r.terminal, name.as_str()) {
-                                (Some(_), "INT") => drop(r.input.as_mut().map(|i| i.write_all(&[3]))),
-                                _ => (r.killer)(),
-                            }
-                        }
-                    }
-                    Frame::Ping { number } => link.send(&[Frame::Pong { number }]).map_err(io)?,
-                    Frame::Bye { .. } => return Ok(()),
-                    _ => {}
+                if !streams.handle(frame, &link).map_err(io)? {
+                    return Ok(());
                 }
             }
         }
     })();
-    for r in running.values_mut() {
-        (r.killer)();
-    }
+    drop(streams);
     link.shutdown();
     eprintln!("xshd: {peer} left");
     result
+}
+
+/// A UDP session with no datagram for this long is over.
+const UDP_IDLE: Duration = Duration::from_secs(15 * 60);
+/// A UDP handshake that has not finished in this time is forgotten.
+const HANDSHAKE_LIFE: Duration = Duration::from_secs(30);
+const MAX_HANDSHAKES: usize = 1024;
+const MAX_RESENDS: u32 = 5;
+
+enum Stage {
+    /// Message 1 is not whole yet, or the client has not sent enough.
+    Hello { whole: Option<Vec<u8>> },
+    /// Message 2 went out; waiting for message 3.
+    Answered { hs: Option<ServerHandshake>, m2: Vec<Vec<u8>>, m3: Assembler },
+    /// Message 4 went out, and is kept in case it was lost.
+    Finished { m4: Vec<Vec<u8>> },
+}
+
+/// A UDP handshake under way from one address.
+struct Greeting {
+    born: Instant,
+    received: usize,
+    m1: Assembler,
+    resends: u32,
+    stage: Stage,
+}
+
+/// One UDP session: its frames arrive here from the socket's reader.
+fn session_udp(link: Arc<Link>, datagrams: mpsc::Receiver<(Vec<u8>, SocketAddr)>, who: String) {
+    let mut streams = Streams::default();
+    let mut heard = Instant::now();
+    'session: loop {
+        match datagrams.recv_timeout(Duration::from_millis(20)) {
+            Ok((d, from)) => {
+                heard = Instant::now();
+                for frame in link.udp_receive(&d, Some(from)) {
+                    if !streams.handle(frame, &link).unwrap_or(false) {
+                        break 'session;
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        link.udp_poll();
+        if heard.elapsed() > UDP_IDLE {
+            break;
+        }
+    }
+    drop(streams);
+    link.shutdown();
+    eprintln!("xshd: {who} left");
+}
+
+fn serve_udp(sock: UdpSocket, me: Arc<Identity>, authorized: PathBuf) {
+    let mut greetings: HashMap<SocketAddr, Greeting> = HashMap::new();
+    let mut sessions: HashMap<[u8; 16], mpsc::Sender<(Vec<u8>, SocketAddr)>> = HashMap::new();
+    let mut rng = random;
+    let mut buf = vec![0u8; 65536];
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
+    let send_all = |parts: &[Vec<u8>], to: SocketAddr| {
+        for p in parts {
+            let _ = sock.send_to(p, to);
+        }
+    };
+    loop {
+        greetings.retain(|_, g| g.born.elapsed() < HANDSHAKE_LIFE);
+        let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+        let d = &buf[..n];
+        if let Some(record) = as_record(d) {
+            if let Some(id) = Session::id_of(record) {
+                if sessions.get(&id).is_some_and(|tx| tx.send((d.to_vec(), from)).is_err()) {
+                    sessions.remove(&id);
+                }
+            }
+            continue;
+        }
+        if !greetings.contains_key(&from) && greetings.len() >= MAX_HANDSHAKES {
+            continue;
+        }
+        let g = greetings.entry(from).or_insert_with(|| Greeting { born: Instant::now(), received: 0, m1: Assembler::new(1), resends: 0, stage: Stage::Hello { whole: None } });
+        g.received += n;
+        let again = |g: &mut Greeting, message: u8| {
+            let first = d.len() > 3 && d[1] == message && d[2] == 0;
+            first && g.resends < MAX_RESENDS && {
+                g.resends += 1;
+                true
+            }
+        };
+        match &mut g.stage {
+            Stage::Hello { whole } => {
+                if whole.is_none() {
+                    *whole = g.m1.add(d);
+                }
+                // Nothing is sent until the client has sent a third of the answer's
+                // size, so this server cannot be pointed at someone else's address.
+                let Some(m1) = whole.as_ref().filter(|_| g.received >= BYTES_BEFORE_ANSWER) else { continue };
+                match ServerHandshake::hello(m1, &me, &mut rng) {
+                    Ok((hs, m2)) => {
+                        let m2 = pieces(2, &m2);
+                        send_all(&m2, from);
+                        g.stage = Stage::Answered { hs: Some(hs), m2, m3: Assembler::new(3) };
+                    }
+                    Err(_) => drop(greetings.remove(&from)),
+                }
+            }
+            Stage::Answered { hs, m2, m3 } => {
+                let Some(m3) = m3.add(d) else {
+                    if again(g, 1) {
+                        if let Stage::Answered { m2, .. } = &g.stage {
+                            send_all(m2, from);
+                        }
+                    }
+                    continue;
+                };
+                let _ = m2;
+                let Some(mut hs) = hs.take() else { continue };
+                let m4 = match hs.auth(&m3) {
+                    Ok(client) if allowed(&authorized, &client.fingerprint()) => {
+                        let (m4, session) = hs.welcome(&mut rng);
+                        let id = *session.id();
+                        let who = format!("{} (UDP)", client.fingerprint_text());
+                        match Link::udp(session, &sock, from) {
+                            Ok(link) => {
+                                let (tx, rx) = mpsc::channel();
+                                sessions.insert(id, tx);
+                                eprintln!("xshd: {from} is {who}");
+                                std::thread::spawn(move || session_udp(Arc::new(link), rx, who));
+                                m4
+                            }
+                            Err(_) => continue,
+                        }
+                    }
+                    Ok(client) => {
+                        eprintln!("xshd: refused {}: not in {}", client.fingerprint_text(), authorized.display());
+                        hs.refuse(REFUSED_UNKNOWN_KEY)
+                    }
+                    Err(_) => {
+                        greetings.remove(&from);
+                        continue;
+                    }
+                };
+                let m4 = pieces(4, &m4);
+                send_all(&m4, from);
+                g.resends = 0;
+                g.stage = Stage::Finished { m4 };
+            }
+            Stage::Finished { .. } => {
+                if again(g, 3) {
+                    if let Stage::Finished { m4 } = &g.stage {
+                        send_all(m4, from);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn main() {
@@ -230,6 +409,14 @@ fn main() {
     let mut out = std::io::stdout();
     let _ = writeln!(out, "xshd listening on {}", listener.local_addr().map(|a| a.to_string()).unwrap_or(listen));
     let _ = writeln!(out, "server fingerprint {}", me.public().fingerprint_text());
+    // The same address serves xsh over UDP, which is what lets a client roam.
+    match UdpSocket::bind(listener.local_addr().map(|a| a.to_string()).unwrap_or_default()) {
+        Ok(udp) => {
+            let (me, authorized) = (me.clone(), authorized.clone());
+            std::thread::spawn(move || serve_udp(udp, me, authorized));
+        }
+        Err(e) => eprintln!("xshd: no UDP on this address ({e}); serving TCP only"),
+    }
     for sock in listener.incoming().flatten() {
         let (me, authorized) = (me.clone(), authorized.clone());
         std::thread::spawn(move || {
