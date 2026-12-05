@@ -1,5 +1,6 @@
 //! xshd: the xsh server. See docs/XSH.md.
 mod common;
+mod x9;
 
 use common::{fail, home, keygen, load_identity, random, read_message, write_message, Link, PORT};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use sxp_share::ShareDir;
 use xsh::datagram::{as_record, pieces, Assembler, BYTES_BEFORE_ANSWER};
 use xsh::handshake::REFUSED_UNKNOWN_KEY;
 use xsh::grant::{Allowed, Grant, Ops};
@@ -26,6 +28,7 @@ const HELP: &str = "xshd: the xsh server
   --identity FILE             this server's identity (default ~/.xsh/server_identity)
   --authorized FILE           who may connect (default ~/.xsh/authorized)
   --roots FILE                whose grants are honoured (default ~/.xsh/roots)
+  --share FOLDER              serve this folder's files (xsh ls, get, put, ...)
 
 The authorized file holds one client fingerprint per line, as `xsh fingerprint`
 prints it on the client, with an optional note after it. A client gets a shell as
@@ -33,7 +36,11 @@ the user xshd runs as.
 
 The roots file holds fingerprints the same way. A key that is not authorized may
 then come in with a grant made by one of them (`xsh grant`): permission for one
-key, until a set time, that needs no change on the server.";
+key, until a set time, that needs no change on the server.
+
+With --share, an authorized client may read and change the files in FOLDER. A
+grant gives only the file rights it names (r read, w write, c create, d delete),
+only in its folder (/share is FOLDER itself), and only until it ends.";
 
 /// A running program on one stream.
 struct Running {
@@ -123,6 +130,8 @@ struct Streams {
     roots: Vec<Fingerprint>,
     /// Grants the client presented, by the stream they are for.
     grants: HashMap<u32, Allowed>,
+    /// The folder served to X9 streams, when there is one.
+    share: Option<ShareDir>,
 }
 
 impl Drop for Streams {
@@ -138,8 +147,27 @@ fn now() -> u64 {
 }
 
 impl Streams {
-    fn new(who: Fingerprint, listed: bool, roots: Vec<Fingerprint>) -> Streams {
-        Streams { running: HashMap::new(), who, listed, roots, grants: HashMap::new() }
+    fn new(who: Fingerprint, listed: bool, roots: Vec<Fingerprint>, share: Option<ShareDir>) -> Streams {
+        Streams { running: HashMap::new(), who, listed, roots, grants: HashMap::new(), share }
+    }
+
+    /// A stream of X9 file operations, held to the client's standing: a listed
+    /// key has the whole share, any other key what its grant for this stream says.
+    fn files(&self, link: &Arc<Link>, stream: u32) -> Result<Running, String> {
+        let share = self.share.clone().ok_or("this server shares no files")?;
+        let cap = if self.listed {
+            x9::cap_for_listed()
+        } else {
+            x9::cap_for_grant(self.grants.get(&stream).ok_or("this key needs a grant to open a stream")?, now())?
+        };
+        let (answers, last) = (link.clone(), link.clone());
+        let input = x9::serve(
+            x9::Files::new(share, cap),
+            move |lane, bytes| answers.send_data(stream, lane, bytes),
+            move |status| drop(last.send(&[Frame::Exit { stream, status }])),
+            now,
+        );
+        Ok(Running { input: Some(Box::new(input)), terminal: None, killer: Box::new(|| {}) })
     }
 
     /// A listed key may run anything. Any other key needs a grant, presented for
@@ -158,8 +186,10 @@ impl Streams {
     /// Acts on one frame. False when the client said goodbye.
     fn handle(&mut self, frame: Frame, link: &Arc<Link>) -> std::io::Result<bool> {
         let allowed = match &frame {
-            Frame::Open { stream, .. } => self.may_run(*stream),
-            _ => Ok(()),
+            Frame::Open { stream, .. } if stream % 2 == 0 || self.running.contains_key(stream) => Err("stream number is not free".to_string()),
+            Frame::Open { kind: Kind::X9, stream, .. } => self.files(link, *stream).map(Some),
+            Frame::Open { stream, .. } => self.may_run(*stream).map(|_| None),
+            _ => Ok(None),
         };
         let running = &mut self.running;
         match frame {
@@ -170,16 +200,12 @@ impl Streams {
                 }
             }
             Frame::Open { stream, kind, arg, cols, rows } => {
-                let started = if stream % 2 == 0 || running.contains_key(&stream) {
-                    Err("stream number is not free".to_string())
-                } else if let Err(why) = allowed {
-                    Err(why)
-                } else {
-                    match kind {
-                        Kind::Command => run_command(link, stream, &arg),
-                        Kind::Terminal => run_terminal(link, stream, &arg, cols, rows),
-                        _ => Err("this server does not offer that kind of stream yet".to_string()),
-                    }
+                let started = match (allowed, kind) {
+                    (Err(why), _) => Err(why),
+                    (Ok(Some(files)), _) => Ok(files),
+                    (Ok(None), Kind::Command) => run_command(link, stream, &arg),
+                    (Ok(None), Kind::Terminal) => run_terminal(link, stream, &arg, cols, rows),
+                    (Ok(None), _) => Err("this server does not offer that kind of stream yet".to_string()),
                 };
                 match started {
                     Ok(r) => {
@@ -224,7 +250,7 @@ impl Streams {
     }
 }
 
-fn serve(mut sock: TcpStream, me: &Identity, authorized: &Path, roots: &Path) -> Result<(), String> {
+fn serve(mut sock: TcpStream, me: &Identity, authorized: &Path, roots: &Path, share: Option<ShareDir>) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let proto = |e: xsh::Error| e.to_string();
     let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
@@ -251,7 +277,7 @@ fn serve(mut sock: TcpStream, me: &Identity, authorized: &Path, roots: &Path) ->
     eprintln!("xshd: {peer} is {}", client.fingerprint_text());
 
     let link = Arc::new(Link::new(session, &sock).map_err(io)?);
-    let mut streams = Streams::new(client.fingerprint(), listed, roots);
+    let mut streams = Streams::new(client.fingerprint(), listed, roots, share);
     let result = (|| -> Result<(), String> {
         loop {
             let Ok(frames) = link.receive(&mut sock) else { return Ok(()) };
@@ -319,7 +345,7 @@ fn session_udp(link: Arc<Link>, datagrams: mpsc::Receiver<(Vec<u8>, SocketAddr)>
     eprintln!("xshd: {who} left");
 }
 
-fn serve_udp(sock: UdpSocket, me: Arc<Identity>, authorized: PathBuf, roots: PathBuf) {
+fn serve_udp(sock: UdpSocket, me: Arc<Identity>, authorized: PathBuf, roots: PathBuf, share: Option<ShareDir>) {
     let mut greetings: HashMap<SocketAddr, Greeting> = HashMap::new();
     let mut sessions: HashMap<[u8; 16], mpsc::Sender<(Vec<u8>, SocketAddr)>> = HashMap::new();
     let mut rng = random;
@@ -384,7 +410,7 @@ fn serve_udp(sock: UdpSocket, me: Arc<Identity>, authorized: PathBuf, roots: Pat
                 let Some(mut hs) = hs.take() else { continue };
                 let m4 = match hs.auth(&m3) {
                     Ok(client) if allowed(&authorized, &client.fingerprint()) || !fingerprints(&roots).is_empty() => {
-                        let streams = Streams::new(client.fingerprint(), allowed(&authorized, &client.fingerprint()), fingerprints(&roots));
+                        let streams = Streams::new(client.fingerprint(), allowed(&authorized, &client.fingerprint()), fingerprints(&roots), share.clone());
                         let (m4, session) = hs.welcome(&mut rng);
                         let id = *session.id();
                         let who = format!("{} (UDP)", client.fingerprint_text());
@@ -430,6 +456,7 @@ fn main() {
     let mut identity = home().join("server_identity");
     let mut authorized = home().join("authorized");
     let mut roots = home().join("roots");
+    let mut share = None;
     let mut action = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -439,6 +466,7 @@ fn main() {
             "--identity" => identity = PathBuf::from(value("a file")),
             "--authorized" => authorized = PathBuf::from(value("a file")),
             "--roots" => roots = PathBuf::from(value("a file")),
+            "--share" => share = Some(PathBuf::from(value("a folder"))),
             "keygen" | "fingerprint" => action = Some(arg.clone()),
             "-h" | "--help" | "help" => {
                 println!("{HELP}");
@@ -460,6 +488,7 @@ fn main() {
         None => {}
     }
     let me = Arc::new(load_identity(&identity).unwrap_or_else(|e| fail(format!("{e}\nMake one with: xshd keygen"))));
+    let share = share.map(|folder| ShareDir::new(&folder).unwrap_or_else(|e| fail(format!("xshd: cannot share that folder: {e}"))));
     let listener = TcpListener::bind(&listen).unwrap_or_else(|e| fail(format!("cannot listen on {listen}: {e}")));
     // Written without `println!`, which would stop the server if nobody reads its output.
     let mut out = std::io::stdout();
@@ -468,15 +497,15 @@ fn main() {
     // The same address serves xsh over UDP, which is what lets a client roam.
     match UdpSocket::bind(listener.local_addr().map(|a| a.to_string()).unwrap_or_default()) {
         Ok(udp) => {
-            let (me, authorized, roots) = (me.clone(), authorized.clone(), roots.clone());
-            std::thread::spawn(move || serve_udp(udp, me, authorized, roots));
+            let (me, authorized, roots, share) = (me.clone(), authorized.clone(), roots.clone(), share.clone());
+            std::thread::spawn(move || serve_udp(udp, me, authorized, roots, share));
         }
         Err(e) => eprintln!("xshd: no UDP on this address ({e}); serving TCP only"),
     }
     for sock in listener.incoming().flatten() {
-        let (me, authorized, roots) = (me.clone(), authorized.clone(), roots.clone());
+        let (me, authorized, roots, share) = (me.clone(), authorized.clone(), roots.clone(), share.clone());
         std::thread::spawn(move || {
-            if let Err(e) = serve(sock, &me, &authorized, &roots) {
+            if let Err(e) = serve(sock, &me, &authorized, &roots, share) {
                 eprintln!("xshd: {e}");
             }
         });

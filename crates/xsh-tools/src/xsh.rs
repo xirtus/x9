@@ -1,5 +1,6 @@
 //! xsh: the xsh client. See docs/XSH.md.
 mod common;
+mod files;
 
 use common::{fail, home, keygen, load_identity, random, read_message, write_message, Link, PORT};
 use std::io::{IsTerminal, Read, Write};
@@ -29,11 +30,24 @@ const HELP: &str = "xsh: the X9 secure shell
 
 Give your fingerprint to the server's owner to be let in.
 
-  xsh grant --to FINGERPRINT --out FILE [--hours N] [--ops LETTERS] [--from FILE]
+Files, where the server shares a folder (PATH is inside that folder):
+  xsh [options] ls HOST:FOLDER
+  xsh [options] get HOST:FILE [LOCAL]
+  xsh [options] put LOCAL HOST:PATH [--replace]
+  xsh [options] mkdir HOST:FOLDER
+  xsh [options] rm HOST:PATH
+  xsh [options] mv HOST:FROM TO [--replace]
+      A file being sent shows up under its name only once it is whole and its
+      checksum matches; a try that was cut off continues where it stopped.
+
+  xsh grant --to FINGERPRINT --out FILE [--hours N] [--ops LETTERS] [--path P] [--from FILE]
       Let another key in without touching the server. The grant is signed with
       your identity, which the server must list in its roots file, or it hands on
       part of a grant you hold (--from). --hours sets when it ends (default 24;
-      0 for no end). --ops (default x): x run programs, g may hand the grant on.";
+      0 for no end). --ops (default x): x run programs, g may hand the grant on,
+      and for files r read, w write, c create, d delete. --path (default /, the
+      whole server) narrows it: /share is the shared folder, /share/photos a
+      folder in it. Running programs needs a grant for /.";
 
 const STREAM: u32 = 1;
 
@@ -79,6 +93,7 @@ fn leave(raw: &mut Raw, code: i32) -> ! {
 /// `xsh grant`: writes a grant file for another key.
 fn make_grant(identity: &Path, args: &[String]) {
     let (mut to, mut out, mut from, mut hours, mut ops) = (None, None, None, 24u64, Ops::EXEC);
+    let mut path = "/".to_string();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |what: &str| it.next().cloned().unwrap_or_else(|| fail(format!("{arg} needs {what}")));
@@ -86,6 +101,7 @@ fn make_grant(identity: &Path, args: &[String]) {
             "--to" => to = Some(parse_fingerprint(&value("a fingerprint")).unwrap_or_else(|| fail("--to needs a fingerprint that starts with xsh-sha384:"))),
             "--out" => out = Some(PathBuf::from(value("a file"))),
             "--from" => from = Some(PathBuf::from(value("a file"))),
+            "--path" => path = value("a path"),
             "--hours" => hours = value("a number").parse().unwrap_or_else(|_| fail("--hours needs a number")),
             "--ops" => ops = Ops::from_letters(&value("letters")).unwrap_or_else(|| fail("--ops takes letters from rwcdsxg")),
             other => fail(format!("xsh grant does not know `{other}`. Try xsh --help.")),
@@ -97,17 +113,17 @@ fn make_grant(identity: &Path, args: &[String]) {
     let ends = if hours == 0 { 0 } else { now + hours * 3600 };
     let mut rng = random;
     let made = match from {
-        None => Grant::issue(&me, &to, ops, ends, "/", &mut rng),
+        None => Grant::issue(&me, &to, ops, ends, &path, &mut rng),
         Some(file) => {
             let held = std::fs::read(&file).unwrap_or_else(|e| fail(format!("xsh: cannot read {}: {e}", file.display())));
             let held = Grant::decode(&held).unwrap_or_else(|_| fail(format!("xsh: {} is not a grant", file.display())));
-            held.hand_on(&me, &to, ops, ends, "/", &mut rng)
+            held.hand_on(&me, &to, ops, ends, &path, &mut rng)
         }
     };
     let grant = match made {
         Ok(g) => g,
         Err(GrantError::MayNotDelegate) => fail("xsh: the grant you hold may not be handed on (it lacks g)."),
-        Err(GrantError::Widened) => fail("xsh: that asks for more than the grant you hold gives: more rights or a later end."),
+        Err(GrantError::Widened) => fail("xsh: that asks for more than the grant you hold gives: more rights, a later end or a wider path."),
         Err(e) => fail(format!("xsh: could not make the grant: {e:?}")),
     };
     std::fs::write(&out, grant.encode()).unwrap_or_else(|e| fail(format!("xsh: cannot write {}: {e}", out.display())));
@@ -225,6 +241,67 @@ fn next_frames(wire: &mut Wire, link: &Link, pinged: &mut Instant) -> std::io::R
     }
 }
 
+/// What the options before the host say.
+pub struct Options {
+    port: u16,
+    udp: bool,
+    pub grant: Option<Vec<u8>>,
+    identity: PathBuf,
+    pinned: Option<Fingerprint>,
+}
+
+/// Connects to `host` and returns the session, asking about a server seen for
+/// the first time. Also returns the server's name for messages.
+fn open_session(host: &str, options: &Options) -> (Wire, Arc<Link>, String) {
+    let (port, udp) = (options.port, options.udp);
+    let me = load_identity(&options.identity).unwrap_or_else(|e| fail(format!("{e}\nMake one with: xsh keygen")));
+    let name = format!("{host}:{port}");
+    let known_file = home().join("known_servers");
+    let expected = options.pinned.or_else(|| known(&known_file, &name));
+
+    let (wire, session) = match connect(host, port, udp, &me, expected.as_ref()) {
+        Met::Connected(wire, session) => (wire, session),
+        Met::Stranger(server) => {
+            // Nothing about this client was sent: the handshake stopped before message 3.
+            if !std::io::stdin().is_terminal() {
+                fail(format!("xsh: {name} is new here. Its fingerprint is\n  {}\nCheck it with the server's owner, then pass it with -k.", server.fingerprint_text()));
+            }
+            eprint!("{name} is new here. Its fingerprint is\n  {}\nCheck it with the server's owner. Trust it? (yes/no) ", server.fingerprint_text());
+            let mut answer = String::new();
+            let _ = std::io::stdin().read_line(&mut answer);
+            if answer.trim() != "yes" {
+                fail("xsh: not connected.");
+            }
+            remember(&known_file, &name, &server.fingerprint_text());
+            match connect(host, port, udp, &me, Some(&server.fingerprint())) {
+                Met::Connected(wire, session) => (wire, session),
+                Met::Stranger(_) => unreachable!("a pinned handshake never returns a stranger"),
+            }
+        }
+    };
+    let link = match &wire {
+        Wire::Tcp(sock) => Link::new(session, sock),
+        Wire::Udp { sock, peer } => Link::udp(session, sock, *peer),
+    };
+    let link = Arc::new(link.unwrap_or_else(|e| fail(format!("xsh: the connection to {name} failed: {e}"))));
+    (wire, link, name)
+}
+
+/// Says goodbye. Over UDP, stays a moment so the goodbye is known to have arrived.
+fn goodbye(wire: &Wire, link: &Link) {
+    let _ = link.send_now(&[Frame::Bye { reason: String::new() }]);
+    let until = Instant::now() + Duration::from_millis(500);
+    while !link.settled() && Instant::now() < until {
+        if let Wire::Udp { sock, .. } = wire {
+            let mut buf = [0u8; 2048];
+            if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                link.udp_receive(&buf[..n], None);
+            }
+        }
+        link.udp_poll();
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut port = PORT;
@@ -268,41 +345,16 @@ fn main() {
         }
         Some(_) => {}
     }
+    let options = Options { port, udp, grant, identity, pinned };
+    if let Some(command @ ("ls" | "get" | "put" | "mkdir" | "rm" | "mv")) = rest.first().map(String::as_str) {
+        files::run(command, &rest[1..], &options);
+    }
     let host = rest.remove(0);
     let command = rest.join(" ");
-    let me = load_identity(&identity).unwrap_or_else(|e| fail(format!("{e}\nMake one with: xsh keygen")));
-    let name = format!("{host}:{port}");
-    let known_file = home().join("known_servers");
-    let expected = pinned.or_else(|| known(&known_file, &name));
-
-    let (mut wire, session) = match connect(&host, port, udp, &me, expected.as_ref()) {
-        Met::Connected(wire, session) => (wire, session),
-        Met::Stranger(server) => {
-            // Nothing about this client was sent: the handshake stopped before message 3.
-            if !std::io::stdin().is_terminal() {
-                fail(format!("xsh: {name} is new here. Its fingerprint is\n  {}\nCheck it with the server's owner, then pass it with -k.", server.fingerprint_text()));
-            }
-            eprint!("{name} is new here. Its fingerprint is\n  {}\nCheck it with the server's owner. Trust it? (yes/no) ", server.fingerprint_text());
-            let mut answer = String::new();
-            let _ = std::io::stdin().read_line(&mut answer);
-            if answer.trim() != "yes" {
-                fail("xsh: not connected.");
-            }
-            remember(&known_file, &name, &server.fingerprint_text());
-            match connect(&host, port, udp, &me, Some(&server.fingerprint())) {
-                Met::Connected(wire, session) => (wire, session),
-                Met::Stranger(_) => unreachable!("a pinned handshake never returns a stranger"),
-            }
-        }
-    };
+    let (mut wire, link, name) = open_session(&host, &options);
     let lost = |e: std::io::Error| -> ! { fail(format!("xsh: the connection to {name} failed: {e}")) };
-    let link = Arc::new(match &wire {
-        Wire::Tcp(sock) => Link::new(session, sock),
-        Wire::Udp { sock, peer } => Link::udp(session, sock, *peer),
-    }
-    .unwrap_or_else(|e| lost(e)));
 
-    if let Some(token) = grant {
+    if let Some(token) = options.grant.clone() {
         link.send_now(&[Frame::Delegate { stream: STREAM, token }]).unwrap_or_else(|e| lost(e));
     }
     let interactive = command.is_empty();
@@ -394,18 +446,7 @@ fn main() {
                     std::process::exit(255);
                 }
                 Frame::Exit { status, .. } => {
-                    let _ = link.send_now(&[Frame::Bye { reason: String::new() }]);
-                    // Over UDP, stay a moment so the goodbye is known to have arrived.
-                    let until = Instant::now() + Duration::from_millis(500);
-                    while !link.settled() && Instant::now() < until {
-                        if let Wire::Udp { sock, .. } = &wire {
-                            let mut buf = [0u8; 2048];
-                            if let Ok((n, _)) = sock.recv_from(&mut buf) {
-                                link.udp_receive(&buf[..n], None);
-                            }
-                        }
-                        link.udp_poll();
-                    }
+                    goodbye(&wire, &link);
                     leave(&mut raw, status);
                 }
                 Frame::Ping { number } => drop(link.send_now(&[Frame::Pong { number }])),

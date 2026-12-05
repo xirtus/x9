@@ -21,6 +21,7 @@ sxp-ns.workspace = true
 sxp-blob.workspace = true
 sxp-crdt.workspace = true
 sxp-drive.workspace = true
+sxp-share.workspace = true
 sxp-wasm.workspace = true
 sxp-transport.workspace = true
 ed25519-dalek.workspace = true

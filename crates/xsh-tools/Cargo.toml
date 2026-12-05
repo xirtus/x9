@@ -15,9 +15,15 @@ path = "src/xshd.rs"
 
 [dependencies]
 xsh = { path = "../xsh" }
+sxp-wire.workspace = true
+sxp-cap.workspace = true
+sxp-ns.workspace = true
+sxp-share.workspace = true
+blake3.workspace = true
 getrandom = "0.2"
 portable-pty = "0.9"
 crossterm = { version = "0.28", default-features = false, features = ["events"] }
 
 [dev-dependencies]
+blake3.workspace = true
 portable-pty = "0.9"

@@ -164,6 +164,36 @@ A client presents a grant with a Delegate frame naming the stream it is about to
 open. Over UDP a grant is larger than a datagram, so the dependable layer sends such
 payloads in parts (`kind` 2 means more follows).
 
+## Files (X9 streams)
+
+A stream of kind 4 carries X9: the client sends SXP request frames and the server
+answers each with one SXP response frame, in order. On the stream every SXP frame has
+its length in front (4 bytes, big endian), since stream data arrives in pieces. So
+files use the same operations as any X9 node (`Walk`, `Read`, `Stat`, `List`,
+`Create`, `Unlink`, `Rename`, `StageOpen`, `StageChunk`, `CommitPath`), inside the
+xsh session's encryption, and need no second connection, key or port.
+
+`xshd --share FOLDER` serves one folder, at the X9 path `/share`:
+
+* A key in the authorized file may read and change everything in it.
+* Any other key gets what the grant it presents for the stream says, and no more: its
+  file ops (`r`, `w`, `c`, `d`), only at or under its path, only until it ends. The
+  end is checked at every operation, so a grant that runs out stops working in the
+  middle of a session. A grant for `/` covers the share; one for a path outside
+  `/share`, or with no file ops, opens nothing.
+* The stream's rights are fixed when it opens. The server answers file operations
+  only: `Attach` and `CapGrant`, which would swap or mint rights, close the stream.
+* Uploads are staged: bytes go to a hidden folder, and the file appears under its
+  name in one step, only when it is whole and its BLAKE3 matches what the client
+  announced. An upload that was cut off continues from the bytes the server kept.
+  Readers see the old file or the new one, never a part.
+* Paths cannot leave the folder: no `..`, and symlinks are never followed out.
+* A request is at most 512 KiB and a response 1 MiB; a client that sends without
+  waiting for answers is cut off.
+
+Limits today: `xsh get` fetches files up to 4 GiB (the X9 `Read` offset is 32 bits);
+a folder must be readable (`r`) to put files into it; one file per command.
+
 ## The tools
 
 `crates/xsh-tools` builds `xsh` (client) and `xshd` (server) for Linux, macOS and
@@ -189,6 +219,24 @@ guest$  xsh -g guest.grant server.example
 
 `--ops xg` lets the guest hand part of it on with `xsh grant --from guest.grant`.
 
+Files, when the server runs `xshd --share /srv/files` (paths are inside that folder):
+
+```text
+client$ xsh put report.pdf server.example:inbox/
+client$ xsh ls server.example:inbox
+client$ xsh get server.example:inbox/report.pdf
+client$ xsh mv server.example:inbox/report.pdf archive/report.pdf
+client$ xsh mkdir server.example:archive/2027
+client$ xsh rm server.example:inbox/old.txt
+```
+
+A guest who may only read one folder, for a week:
+
+```text
+you$    xsh grant --to xsh-sha384:... --ops r --path /share/photos --hours 168 --out photos.grant
+guest$  xsh -g photos.grant get server.example:photos/cat.jpg
+```
+
 The first visit shows the server's fingerprint and asks before anything about the
 client is sent; after a yes it is kept in `~/.xsh/known_servers`, and a server that
 later shows another identity is refused. Scripts pass the fingerprint with `-k`.
@@ -201,10 +249,12 @@ Done: the protocol core with tests (handshake, tamper checks, records, replay, r
 frames, pieces, dependable delivery over a network that loses, repeats and shuffles);
 `xsh` and `xshd` over TCP and UDP with terminals, commands, window resizing, exit
 status, key pinning and grants, tested end to end on Linux, including a UDP session through
-a network that loses one datagram in six and changes the client's address half-way.
+a network that loses one datagram in six and changes the client's address half-way;
+files over X9 streams (`ls`, `get`, `put`, `mkdir`, `rm`, `mv`) over TCP and UDP, with
+staged uploads that resume, held to the key's standing or its grant.
 
 Not yet: the tools have not been run on macOS or Windows; no congestion control over
-UDP beyond a fixed window of 256 payloads; X9 file streams wired to `sxp-ns` (grants already carry paths and file ops for
-them; the tools so far only check `x` on `/`); no way yet to revoke a grant before it
+UDP beyond a fixed window of 256 payloads; files larger than 4 GiB on `get`, whole
+folders in one command, and other X9 services (blobs, live streams) on a stream; no way yet to revoke a grant before it
 ends; shell marks from a shell that sends them; per-stream credit; an independent security review before
 anyone relies on it.
