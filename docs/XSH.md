@@ -1,0 +1,154 @@
+# xsh: the X9 secure shell
+
+xsh is a remote shell protocol for X9. It is **not** SSH and does not try to be wire
+compatible with it. SSH stays what outside clients use to reach a system; xsh is the
+better thing for systems to move to. The protocol core is the `xsh` crate
+(`crates/xsh`): no I/O, `no_std`, so one implementation serves Linux, macOS, Windows
+and SexOS.
+
+## Why a new protocol
+
+| | SSH-2 | xsh |
+|---|---|---|
+| Key agreement | negotiated; classical-only still common | always ML-KEM-1024 **and** X25519 |
+| Identity | one signature (Ed25519, RSA, ECDSA) | Ed25519 **and** ML-DSA-87, both must verify |
+| Algorithm choice | negotiated lists (downgrade surface, Terrapin) | one fixed suite per protocol version |
+| Bulk cipher | several | AES-256-GCM only |
+| Who is talking | host key sent in the clear | both identities sealed |
+| Network change | session dies with the TCP connection | records are named by session, not address |
+| Terminal state | escape codes guessed out of the byte stream | typed marks (prompt, run, done, folder) |
+| Reaching a third system | agent forwarding (the far host can use every key) | hand over one attenuated, expiring capability |
+
+The suite follows CNSA 2.0 levels: ML-KEM-1024, ML-DSA-87, AES-256, SHA-384. The
+classical halves (X25519, Ed25519) are kept on purpose: the lattice schemes are young,
+and a hybrid stays safe unless both halves fail.
+
+There is no negotiation. The suite string
+`xsh/1 mlkem1024+x25519 ed25519+mldsa87 aes256gcm hkdf-sha384` is hashed into every
+handshake. A future suite is a new protocol version with a new first byte sequence, and
+two sides that disagree simply do not connect; nothing can be talked down.
+
+## Identities
+
+An identity is an Ed25519 key and an ML-DSA-87 key grown from one 64-byte seed. The
+public half is 2,624 bytes (32 + 2,592). Its **fingerprint** is SHA-384 of those bytes,
+written `xsh-sha384:` followed by 96 hex digits. Files pin fingerprints: a client's
+known servers, a server's allowed clients.
+
+A signature is both signatures, 4,691 bytes (64 + 4,627), over the same message with
+the context `xsh1`. ML-DSA signing is hedged with fresh randomness.
+
+## Handshake
+
+Four messages. Braces mean sealed with AES-256-GCM under a key from both key agreements.
+
+```text
+client                                                         server
+1  01 "xsh1" | X25519 key (32) | ML-KEM-1024 key (1568)   -->
+<--  2  02 | X25519 key (32) | ML-KEM ciphertext (1568) | { identity | signature }
+3  03 | { identity | signature }                          -->
+<--  4  04 | { verdict (1) | session id (16) }
+```
+
+* `said` is a running SHA-384 over the suite string and every message so far, each
+  with a 4-byte length in front.
+* Shared secret: HKDF-SHA-384 extract over `K_mlkem || K_x25519`, salted with
+  SHA-384 of the suite string. X25519 results that are not contributory are refused,
+  and the ML-KEM key must pass the FIPS 203 check.
+* Every key is HKDF expand with `"xsh1 " | purpose | said`, where the purposes are
+  `server hello`, `client auth`, `server finish`, `client to server` and
+  `server to client`. Each handshake key seals exactly one message.
+* The server signs `"xsh1 server" | said` after the clear part of message 2. The
+  client signs `"xsh1 client" | said` after all of message 2, so its signature covers
+  the server's identity and cannot be replayed to another server.
+* A client that pins a server checks the fingerprint before it sends message 3, so a
+  stranger learns nothing about it.
+* The server looks the client's fingerprint up and answers with a verdict: 0 welcome,
+  1 unknown key, 2 busy.
+
+A handshake is about 16 KB in all. On a stream transport each message is sent with a
+4-byte length in front. A datagram transport has to split messages 2 and 3; that
+framing belongs to the transport.
+
+## Records
+
+```text
+session id (16) | epoch (4) | number (8) | AES-256-GCM(payload) | tag (16)
+```
+
+The 28-byte header is authenticated. The nonce is the direction's IV with the record
+number folded in, and each direction has its own key, so a nonce never repeats. The
+receiver keeps the newest number and a 64-record window, takes each record once and
+refuses the rest.
+
+**Roaming.** Nothing ties a record to an address or to the record before it. A server
+finds the session by the id in the header; only a record that opens *and* is the newest
+so far moves the session's return path, so a replayed old packet cannot pull a session
+away. A client that wakes on another network just sends its next record.
+
+**Rekeying.** A sender steps its key with a one-way HKDF step every 2^32 records, or
+whenever it likes, and raises the epoch. The receiver follows only when a record
+actually opens under the next key.
+
+## Frames
+
+A record's payload is a run of frames: `type (1) | stream (4) | length (4) | body`.
+The client numbers the streams it opens with odd numbers, the server with even ones.
+Unknown frame types are skipped.
+
+| Type | Frame | Body |
+|---|---|---|
+| 1 | Open | kind (1), cols (2), rows (2), argument |
+| 2 | Accept | |
+| 3 | Refuse | reason |
+| 4 | Data | lane (1: 0 in/out, 1 errors), bytes |
+| 5 | Credit | bytes the sender may now be sent (4) |
+| 6 | Resize | cols (2), rows (2) |
+| 7 | Signal | name, such as `INT` |
+| 8 | End | |
+| 9 | Exit | status (4, signed) |
+| 10 | Mark | mark (1), text |
+| 11 | Delegate | capability token |
+| 12, 13 | Ping, Pong | number (8) |
+| 14 | Bye | reason |
+
+Stream kinds: 1 terminal, 2 command, 3 RPC to a named service, 4 an X9 (SXP) session
+under the session's capabilities. Marks: 1 prompt, 2 run (the command), 3 done (its
+status), 4 folder, 5 title.
+
+**Delegate** replaces agent forwarding. Instead of letting the far host use every key
+the user has, the client hands it one capability token that is narrower than its own
+and expires, good only for what that stream needs.
+
+## The tools
+
+`crates/xsh-tools` builds `xsh` (client) and `xshd` (server) for Linux, macOS and
+Windows. They carry xsh over TCP, port 9022 by default.
+
+```text
+server$ xshd keygen                 # prints the server's fingerprint
+client$ xsh keygen                  # prints your fingerprint
+server$ echo "xsh-sha384:... alice's laptop" >> ~/.xsh/authorized
+server$ xshd
+client$ xsh server.example          # a shell
+client$ xsh server.example uname -a # one command, with its output and exit status
+```
+
+The first visit shows the server's fingerprint and asks before anything about the
+client is sent; after a yes it is kept in `~/.xsh/known_servers`, and a server that
+later shows another identity is refused. Scripts pass the fingerprint with `-k`.
+Keys live in `~/.xsh` (or `XSH_HOME`). A client gets a shell as the user `xshd` runs
+as.
+
+## Status
+
+Done: the protocol core with tests (handshake, tamper checks, records, replay, rekey,
+frames); `xsh` and `xshd` over TCP with terminals, commands, window resizing, exit
+status and key pinning, tested end to end on Linux.
+
+Not yet: the tools have not been run on macOS or Windows; a UDP transport with
+roaming and resend (the record layer is ready for it, the TCP tools do not roam);
+X9 streams wired to `sxp-ns`; capability tokens signed with Ed25519 + ML-DSA-87 and
+the Delegate frame's use; shell marks from a shell that sends them; per-stream credit
+(TCP's own back-pressure stands in); an independent security review before anyone
+relies on it.
