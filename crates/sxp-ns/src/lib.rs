@@ -8,6 +8,8 @@
 
 extern crate alloc;
 
+mod mutate;
+
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
@@ -39,6 +41,12 @@ pub enum NsError {
     InvalidFid,
     InvalidBody,
     ReadOnly,
+    /// The name is already taken.
+    Exists,
+    /// The directory still holds entries.
+    NotEmpty,
+    /// This namespace does not offer the operation (e.g. a read-only export).
+    Unsupported,
 }
 
 impl From<CapError> for NsError {
@@ -57,6 +65,9 @@ impl NsError {
             Self::Cap(_) => Status::PermissionDenied,
             Self::InvalidFid => Status::InvalidFid,
             Self::InvalidBody => Status::InvalidFrame,
+            Self::Exists => Status::Exists,
+            Self::NotEmpty => Status::NotEmpty,
+            Self::Unsupported => Status::Unsupported,
         }
     }
 }
@@ -83,6 +94,70 @@ pub trait Namespace {
             reserved: [0u8; 12],
         })
     }
+
+    // ---- Writable shares (all optional: the defaults refuse) ----
+
+    /// Make an empty file (`dir == false`) or a directory at `path`. `Exists` if taken.
+    fn create(&mut self, _path: &str, _dir: bool) -> Result<(), NsError> {
+        Err(NsError::Unsupported)
+    }
+    /// Remove a file or an empty directory (`NotEmpty` otherwise).
+    fn unlink(&mut self, _path: &str) -> Result<(), NsError> {
+        Err(NsError::Unsupported)
+    }
+    /// Move `from` to `to` in one atomic step; `Exists` if `to` is taken and not `replace`.
+    fn rename(&mut self, _from: &str, _to: &str, _replace: bool) -> Result<(), NsError> {
+        Err(NsError::Unsupported)
+    }
+    /// The direct children of directory `path`. The default derives them from
+    /// [`Namespace::list`] (directories show up as soon as they hold a file).
+    fn list_dir(&self, path: &str) -> Result<Vec<DirListing>, NsError> {
+        let dir = normalize_path(path);
+        let mut out: BTreeMap<String, DirListing> = BTreeMap::new();
+        for full in self.list(&dir) {
+            let rest = if dir == "/" { full.trim_start_matches('/') } else { match full.strip_prefix(dir.as_str()) { Some(r) => r.trim_start_matches('/'), None => continue } };
+            if rest.is_empty() { continue; }
+            match rest.split_once('/') {
+                Some((child, _)) => { out.entry(child.to_string()).or_insert(DirListing { name: child.to_string(), kind: sxp_wire::payload::node_kind::DIR, size: 0, mtime: 0 }); }
+                None => {
+                    let st = self.stat(&full).ok();
+                    out.insert(rest.to_string(), DirListing { name: rest.to_string(), kind: sxp_wire::payload::node_kind::FILE, size: st.map_or(0, |s| s.size), mtime: st.map_or(0, |s| s.mtime) });
+                }
+            }
+        }
+        if out.is_empty() && !self.exists(&dir) && dir != "/" { return Err(NsError::NotFound); }
+        Ok(out.into_values().collect())
+    }
+    /// Bytes already held for staged upload `key` (0 if none).
+    fn stage_len(&self, _key: &str) -> Result<u64, NsError> {
+        Err(NsError::Unsupported)
+    }
+    /// Append to staged upload `key`; returns the new length. Staged data must survive
+    /// a crash so uploads resume (a hidden `.x9-stage-*` file beside the target, say).
+    fn stage_append(&mut self, _key: &str, _data: &[u8]) -> Result<u64, NsError> {
+        Err(NsError::Unsupported)
+    }
+    /// Read back staged bytes (to re-hash when an upload resumes).
+    fn stage_read(&self, _key: &str, _offset: u64, _max_len: usize) -> Result<Vec<u8>, NsError> {
+        Err(NsError::Unsupported)
+    }
+    /// Atomically link staged `key` at `path` (replacing only if `replace`).
+    fn stage_commit(&mut self, _key: &str, _path: &str, _replace: bool) -> Result<(), NsError> {
+        Err(NsError::Unsupported)
+    }
+    /// Throw a staged upload away.
+    fn stage_abort(&mut self, _key: &str) -> Result<(), NsError> {
+        Err(NsError::Unsupported)
+    }
+}
+
+/// One entry of [`Namespace::list_dir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirListing {
+    pub name: String,
+    pub kind: u8,
+    pub size: u64,
+    pub mtime: u64,
 }
 
 /// Infer a canonical [`MimeType`] from magic bytes or UTF-8 validity.
@@ -147,6 +222,9 @@ pub struct StreamSubscription {
 #[derive(Default)]
 pub struct MemNamespace {
     files: BTreeMap<String, Vec<u8>>,
+    /// Directories made with `create` (others exist implicitly while they hold files).
+    dirs: BTreeSet<String>,
+    stages: BTreeMap<String, Vec<u8>>,
 }
 
 impl MemNamespace {
@@ -178,7 +256,7 @@ impl Namespace for MemNamespace {
 
     fn exists(&self, path: &str) -> bool {
         let key = normalize_path(path);
-        self.files.contains_key(&key)
+        self.files.contains_key(&key) || self.dirs.contains(&key)
     }
 
     fn list(&self, prefix: &str) -> Vec<String> {
@@ -188,6 +266,126 @@ impl Namespace for MemNamespace {
             .filter(|k| path_matches_prefix(k, &norm))
             .cloned()
             .collect()
+    }
+
+    fn create(&mut self, path: &str, dir: bool) -> Result<(), NsError> {
+        let key = normalize_path(path);
+        if self.files.contains_key(&key) || self.is_dir(&key) {
+            return Err(NsError::Exists);
+        }
+        if dir {
+            self.dirs.insert(key);
+        } else {
+            self.files.insert(key, Vec::new());
+        }
+        Ok(())
+    }
+
+    fn unlink(&mut self, path: &str) -> Result<(), NsError> {
+        let key = normalize_path(path);
+        if self.files.remove(&key).is_some() {
+            return Ok(());
+        }
+        if !self.is_dir(&key) {
+            return Err(NsError::NotFound);
+        }
+        let inside = |k: &String| k != &key && path_matches_prefix(k, &key);
+        if self.files.keys().any(inside) || self.dirs.iter().any(inside) {
+            return Err(NsError::NotEmpty);
+        }
+        self.dirs.remove(&key);
+        Ok(())
+    }
+
+    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), NsError> {
+        let (from, to) = (normalize_path(from), normalize_path(to));
+        if from == to {
+            return Ok(());
+        }
+        if let Some(data) = self.files.get(&from).cloned() {
+            if self.is_dir(&to) || (!replace && self.files.contains_key(&to)) {
+                return Err(NsError::Exists);
+            }
+            self.files.remove(&from);
+            self.files.insert(to, data);
+            return Ok(());
+        }
+        if !self.is_dir(&from) {
+            return Err(NsError::NotFound);
+        }
+        if self.files.contains_key(&to) || self.is_dir(&to) || path_matches_prefix(&to, &from) {
+            return Err(NsError::Exists);
+        }
+        let moved = |k: &str| alloc::format!("{}{}", to, &k[from.len()..]);
+        let files: Vec<String> = self.files.keys().filter(|k| path_matches_prefix(k, &from)).cloned().collect();
+        for k in files {
+            let v = self.files.remove(&k).unwrap();
+            self.files.insert(moved(&k), v);
+        }
+        let dirs: Vec<String> = self.dirs.iter().filter(|k| path_matches_prefix(k, &from)).cloned().collect();
+        for k in dirs {
+            self.dirs.remove(&k);
+            self.dirs.insert(moved(&k));
+        }
+        Ok(())
+    }
+
+    fn list_dir(&self, path: &str) -> Result<Vec<DirListing>, NsError> {
+        let dir = normalize_path(path);
+        if dir != "/" && !self.is_dir(&dir) {
+            return Err(if self.files.contains_key(&dir) { NsError::InvalidFid } else { NsError::NotFound });
+        }
+        let mut out: BTreeMap<String, DirListing> = BTreeMap::new();
+        let child = |k: &str| -> Option<(String, bool)> {
+            let rest = if dir == "/" { k.strip_prefix('/')? } else { k.strip_prefix(dir.as_str())?.strip_prefix('/')? };
+            match rest.split_once('/') { Some((c, _)) => Some((c.into(), true)), None if !rest.is_empty() => Some((rest.into(), false)), None => None }
+        };
+        for (k, v) in &self.files {
+            if let Some((name, is_dir)) = child(k) {
+                let kind = if is_dir { sxp_wire::payload::node_kind::DIR } else { sxp_wire::payload::node_kind::FILE };
+                out.entry(name.clone()).or_insert(DirListing { name, kind, size: if is_dir { 0 } else { v.len() as u64 }, mtime: 0 });
+            }
+        }
+        for k in &self.dirs {
+            if let Some((name, _)) = child(k) {
+                out.entry(name.clone()).or_insert(DirListing { name, kind: sxp_wire::payload::node_kind::DIR, size: 0, mtime: 0 });
+            }
+        }
+        Ok(out.into_values().collect())
+    }
+
+    fn stage_len(&self, key: &str) -> Result<u64, NsError> {
+        Ok(self.stages.get(key).map_or(0, |v| v.len() as u64))
+    }
+    fn stage_append(&mut self, key: &str, data: &[u8]) -> Result<u64, NsError> {
+        let v = self.stages.entry(key.into()).or_default();
+        v.extend_from_slice(data);
+        Ok(v.len() as u64)
+    }
+    fn stage_read(&self, key: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, NsError> {
+        let v = self.stages.get(key).ok_or(NsError::NotFound)?;
+        let start = (offset as usize).min(v.len());
+        Ok(v[start..(start + max_len).min(v.len())].to_vec())
+    }
+    fn stage_commit(&mut self, key: &str, path: &str, replace: bool) -> Result<(), NsError> {
+        let target = normalize_path(path);
+        if self.is_dir(&target) || (!replace && self.files.contains_key(&target)) {
+            return Err(NsError::Exists);
+        }
+        let data = self.stages.remove(key).ok_or(NsError::NotFound)?;
+        self.files.insert(target, data);
+        Ok(())
+    }
+    fn stage_abort(&mut self, key: &str) -> Result<(), NsError> {
+        self.stages.remove(key);
+        Ok(())
+    }
+}
+
+impl MemNamespace {
+    /// Made with `create`, or holding at least one file.
+    fn is_dir(&self, key: &str) -> bool {
+        key == "/" || self.dirs.contains(key) || self.files.keys().any(|k| k != key && path_matches_prefix(k, key))
     }
 }
 
@@ -351,6 +549,8 @@ pub struct Session<N: Namespace> {
     revocation_checker: Option<Box<dyn RevocationChecker>>,
     revoked_signatures: BTreeSet<[u8; 64]>,
     stats: SessionStats,
+    stages: BTreeMap<u32, mutate::Stage>,
+    next_stage: u32,
 }
 
 impl<N: Namespace> Session<N> {
@@ -368,6 +568,8 @@ impl<N: Namespace> Session<N> {
             revocation_checker: None,
             revoked_signatures: BTreeSet::new(),
             stats: SessionStats::default(),
+            stages: BTreeMap::new(),
+            next_stage: 1,
         }
     }
 
@@ -883,6 +1085,16 @@ impl<N: Namespace> Session<N> {
                     self.fids.remove(&fid);
                     self.subscriptions.remove(&fid);
                     push_op_counted(&mut writer, &mut self.stats, Opcode::Clunk, fid, Status::Ok, &[])?;
+                }
+                Opcode::Create
+                | Opcode::Unlink
+                | Opcode::Rename
+                | Opcode::List
+                | Opcode::StageOpen
+                | Opcode::StageChunk
+                | Opcode::CommitPath => {
+                    let (status, body) = self.mutate(opcode, fid, op.body, view.header.pku_domain, now_secs);
+                    push_op_counted(&mut writer, &mut self.stats, opcode, fid, status, &body)?;
                 }
                 _ => {
                     push_op_counted(&mut writer, &mut self.stats, opcode, fid, Status::Unsupported, &[])?;

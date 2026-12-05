@@ -9,6 +9,7 @@ description = "Plan 9 per-process private namespaces, MountTable, and pipelined 
 sxp-wire.workspace = true
 sxp-cap.workspace = true
 sxp-ui.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true

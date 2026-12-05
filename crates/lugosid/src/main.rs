@@ -4,6 +4,9 @@
 //! 1. Encrypted UDP + `Noise_IK_25519_ChaChaPoly_BLAKE2s` (`--udp-bind`)
 //! 2. Raw binary SXP WebSocket gateway (`--ws-bind`) with 1 Hz `FLAG_STREAM_PUSH`
 
+mod share_dir;
+use share_dir::ShareDir;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -577,6 +580,11 @@ struct Cli {
     /// Serve a local directory read-only under /site (with auto-generated SXUI /site/ui/index)
     #[arg(long, value_name = "PATH")]
     serve_dir: Option<PathBuf>,
+
+    /// Share a local directory read/write under /share: list, create, rename, delete and
+    /// atomic BLAKE3-verified uploads, for sessions whose cap token grants `ops=rwcd`.
+    #[arg(long, value_name = "PATH")]
+    share_dir: Option<PathBuf>,
 }
 
 /// Parsed `--mount <name>=<addr>:<pubkey_hex>` remote peer specification.
@@ -2270,6 +2278,7 @@ struct DynamicNamespace {
     local: SharedNamespace,
     peers: PeerMountRegistry,
     serve_dir: Option<ReadOnlyDirNamespace>,
+    share: Option<ShareDir>,
 }
 
 impl DynamicNamespace {
@@ -2278,6 +2287,29 @@ impl DynamicNamespace {
             local,
             peers,
             serve_dir: None,
+            share: None,
+        }
+    }
+
+    fn with_share(mut self, share: Option<ShareDir>) -> Self {
+        self.share = share;
+        self
+    }
+
+    /// The share, if `path` is under /share and one is configured.
+    fn share_for(&self, path: &str) -> Option<&ShareDir> {
+        if ShareDir::is_share_path(&normalize_simple(path)) {
+            self.share.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn share_for_mut(&mut self, path: &str) -> Option<&mut ShareDir> {
+        if ShareDir::is_share_path(&normalize_simple(path)) {
+            self.share.as_mut()
+        } else {
+            None
         }
     }
 
@@ -2304,6 +2336,9 @@ impl DynamicNamespace {
 
 impl Namespace for DynamicNamespace {
     fn read(&self, path: &str, offset: usize, max_len: usize) -> Result<Vec<u8>, NsError> {
+        if let Some(d) = self.share_for(path) {
+            return d.read(path, offset, max_len);
+        }
         let norm = normalize_simple(path);
         if Self::is_site_path(&norm) {
             if let Some(ref dir) = self.serve_dir {
@@ -2331,6 +2366,9 @@ impl Namespace for DynamicNamespace {
     }
 
     fn write(&mut self, path: &str, data: &[u8]) -> Result<usize, NsError> {
+        if let Some(d) = self.share_for_mut(path) {
+            return d.write(path, data);
+        }
         let norm = normalize_simple(path);
         if Self::is_site_path(&norm) {
             if let Some(ref mut dir) = self.serve_dir {
@@ -2344,6 +2382,9 @@ impl Namespace for DynamicNamespace {
     }
 
     fn exists(&self, path: &str) -> bool {
+        if let Some(d) = self.share_for(path) {
+            return d.exists(path);
+        }
         let norm = normalize_simple(path);
         if Self::is_site_path(&norm) {
             if let Some(ref dir) = self.serve_dir {
@@ -2357,6 +2398,9 @@ impl Namespace for DynamicNamespace {
     }
 
     fn list(&self, prefix: &str) -> Vec<String> {
+        if let Some(d) = self.share_for(prefix) {
+            return d.list(prefix);
+        }
         let norm = normalize_simple(prefix);
         if Self::is_site_path(&norm) {
             if let Some(ref dir) = self.serve_dir {
@@ -2389,6 +2433,9 @@ impl Namespace for DynamicNamespace {
     }
 
     fn stat(&self, path: &str) -> Result<NodeStat, NsError> {
+        if let Some(d) = self.share_for(path) {
+            return d.stat(path);
+        }
         let norm = normalize_simple(path);
         if Self::is_site_path(&norm) {
             if let Some(ref dir) = self.serve_dir {
@@ -2399,6 +2446,87 @@ impl Namespace for DynamicNamespace {
             return remote.stat(&rel);
         }
         self.local.stat(&norm)
+    }
+
+    // Writable operations exist only under /share; everything else stays as it was.
+    fn create(&mut self, path: &str, dir: bool) -> Result<(), NsError> {
+        self.share_for_mut(path)
+            .ok_or(NsError::Unsupported)?
+            .create(path, dir)
+    }
+
+    fn unlink(&mut self, path: &str) -> Result<(), NsError> {
+        self.share_for_mut(path)
+            .ok_or(NsError::Unsupported)?
+            .unlink(path)
+    }
+
+    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), NsError> {
+        if self.share_for(to).is_none() {
+            return Err(NsError::Unsupported);
+        }
+        self.share_for_mut(from)
+            .ok_or(NsError::Unsupported)?
+            .rename(from, to, replace)
+    }
+
+    fn list_dir(&self, path: &str) -> Result<Vec<sxp_ns::DirListing>, NsError> {
+        if let Some(d) = self.share_for(path) {
+            return d.list_dir(path);
+        }
+        // Elsewhere: derive children from this namespace's flat listing.
+        let dir = normalize_simple(path);
+        let mut out: BTreeMap<String, sxp_ns::DirListing> = BTreeMap::new();
+        for full in self.list(&dir) {
+            let rest = if dir == "/" {
+                full.trim_start_matches('/')
+            } else {
+                match full.strip_prefix(dir.as_str()) {
+                    Some(r) => r.trim_start_matches('/'),
+                    None => continue,
+                }
+            };
+            let Some(name) = rest.split('/').next().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let kind = if rest.contains('/') { 1 } else { 0 };
+            out.entry(name.to_string())
+                .or_insert(sxp_ns::DirListing {
+                    name: name.to_string(),
+                    kind,
+                    size: 0,
+                    mtime: 0,
+                });
+        }
+        Ok(out.into_values().collect())
+    }
+
+    fn stage_len(&self, key: &str) -> Result<u64, NsError> {
+        self.share.as_ref().ok_or(NsError::Unsupported)?.stage_len(key)
+    }
+
+    fn stage_append(&mut self, key: &str, data: &[u8]) -> Result<u64, NsError> {
+        self.share
+            .as_mut()
+            .ok_or(NsError::Unsupported)?
+            .stage_append(key, data)
+    }
+
+    fn stage_read(&self, key: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, NsError> {
+        self.share
+            .as_ref()
+            .ok_or(NsError::Unsupported)?
+            .stage_read(key, offset, max_len)
+    }
+
+    fn stage_commit(&mut self, key: &str, path: &str, replace: bool) -> Result<(), NsError> {
+        self.share_for_mut(path)
+            .ok_or(NsError::Unsupported)?
+            .stage_commit(key, path, replace)
+    }
+
+    fn stage_abort(&mut self, key: &str) -> Result<(), NsError> {
+        self.share.as_mut().ok_or(NsError::Unsupported)?.stage_abort(key)
     }
 }
 
@@ -3271,6 +3399,7 @@ struct SessionDeps {
     ns: SharedNamespace,
     peers: PeerMountRegistry,
     serve_dir: Option<ReadOnlyDirNamespace>,
+    share: Option<ShareDir>,
     blobs: Arc<RwLock<DiskBlobStore>>,
     blob_writer: StreamingDiskBlobWriter,
     revocations: SharedRevocationList,
@@ -3351,10 +3480,12 @@ fn dispatch_with_compression(
 }
 
 fn make_session(deps: &SessionDeps) -> Session<DynamicNamespace> {
+    // Sessions start without create/delete: changing /share always takes a signed
+    // token (Attach) that grants them, even on an open node.
     let initial_rights = if deps.strict_caps {
         Rights::READ.union(Rights::STREAM)
     } else {
-        Rights::ALL
+        Rights(Rights::ALL.0 & !(Rights::CREATE.0 | Rights::DELETE.0))
     };
     let cap = CapToken::mint(deps.node_id, NodeId::ANY, initial_rights, 0, 0, "/")
         .expect("root cap token must be valid");
@@ -3363,7 +3494,8 @@ fn make_session(deps: &SessionDeps) -> Session<DynamicNamespace> {
         ns: deps.ns.clone(),
     };
     let dyn_ns = DynamicNamespace::new(deps.ns.clone(), Arc::clone(&deps.peers))
-        .with_serve_dir(deps.serve_dir.clone());
+        .with_serve_dir(deps.serve_dir.clone())
+        .with_share(deps.share.clone());
     let mut session = Session::new(cap, dyn_ns);
     session.set_blob_provider(Box::new(provider));
     session.set_blob_writer(Box::new(deps.blob_writer.clone()));
@@ -3738,6 +3870,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(dir) => Some(ReadOnlyDirNamespace::new(dir, "/site", "xp://local/site")?),
         None => None,
     };
+    let share = match cli.share_dir.as_deref() {
+        Some(dir) => Some(ShareDir::new(dir)?),
+        None => None,
+    };
 
     let mut mount_specs = Vec::with_capacity(cli.mounts.len());
     for raw in &cli.mounts {
@@ -4002,6 +4138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ns: ns.clone(),
         peers: Arc::clone(&peers),
         serve_dir: serve_dir.clone(),
+        share: share.clone(),
         blobs: Arc::clone(&blobs),
         blob_writer,
         revocations,
@@ -4174,6 +4311,7 @@ mod tests {
             ns,
             peers,
             serve_dir: None,
+            share: None,
             blobs: store,
             blob_writer,
             revocations,
