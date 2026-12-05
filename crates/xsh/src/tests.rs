@@ -19,6 +19,10 @@ fn rng(seed: u64) -> impl FnMut(&mut [u8]) {
     }
 }
 
+pub(crate) fn sessions() -> (Session, Session) {
+    connect(&identity(1), &identity(2))
+}
+
 fn identity(seed: u8) -> Identity {
     Identity::from_seed(&[seed; 64])
 }
@@ -251,4 +255,120 @@ fn frames_round_trip_and_unknown_ones_are_skipped() {
     assert_eq!(Frame::decode_all(&[4, 0, 0, 0, 1, 0, 0, 0, 0]), Err(Error::Malformed), "data with no lane byte");
     assert_eq!(Frame::decode_all(&[3, 0, 0, 0, 1, 0, 0, 0, 1, 0xff]), Err(Error::Malformed), "text must be UTF-8");
     assert_eq!(Frame::decode_all(&[]).unwrap(), vec![]);
+}
+
+mod datagram {
+    use super::{rng, sessions};
+    use crate::datagram::*;
+    use crate::Error;
+    use alloc::collections::VecDeque;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn handshake_messages_cross_in_pieces_in_any_order() {
+        let message: Vec<u8> = (0..9300u32).map(|i| (i * 7) as u8).collect();
+        let mut parts = pieces(2, &message);
+        assert_eq!(parts.len(), 8);
+        assert!(parts.iter().all(|p| p.len() <= 1204));
+        parts.reverse();
+        parts.insert(3, parts[0].clone());
+        let mut a = Assembler::new(2);
+        let mut whole = None;
+        for p in &parts {
+            assert!(Assembler::new(3).add(p).is_none(), "a piece of another message is ignored");
+            whole = a.add(p).or(whole);
+        }
+        assert_eq!(whole, Some(message));
+        let mut a = Assembler::new(1);
+        for junk in [&[][..], &[0, 1, 0, 0, 9], &[0, 1, 5, 2, 9], &[0, 1, 0, 200, 9], &[1, 1, 0, 1, 9], &[0, 1, 0, 1]] {
+            assert!(a.add(junk).is_none());
+        }
+        assert_eq!(a.add(&[0, 1, 0, 1, 9]), Some(alloc::vec![9]));
+    }
+
+    /// Carries datagrams between two sides while losing, repeating and shuffling them.
+    #[test]
+    fn everything_arrives_once_and_in_order_over_a_bad_network() {
+        let (c, s) = sessions();
+        let (mut c, mut s) = (Reliable::new(c), Reliable::new(s));
+        let mut chance = rng(99);
+        let mut roll = move || {
+            let mut b = [0u8; 1];
+            chance(&mut b);
+            b[0]
+        };
+        let total = 600u32;
+        let (mut to_s, mut to_c): (VecDeque<Vec<u8>>, VecDeque<Vec<u8>>) = Default::default();
+        let (mut sent_c, mut sent_s) = (0u32, 0u32);
+        let (mut got_s, mut got_c): (Vec<u32>, Vec<u32>) = Default::default();
+        let mut now = 0u64;
+        let mut hop = |from: Vec<Vec<u8>>, wire: &mut VecDeque<Vec<u8>>, roll: &mut dyn FnMut() -> u8| {
+            for d in from {
+                match roll() % 10 {
+                    0..=2 => {}
+                    3 => {
+                        wire.push_back(d.clone());
+                        wire.push_front(d);
+                    }
+                    4 => wire.push_front(d),
+                    _ => wire.push_back(d),
+                }
+            }
+        };
+        while (got_s.len() as u32) < total || (got_c.len() as u32) < total || !c.settled() || !s.settled() {
+            now += 20;
+            assert!(now < 3_000_000, "stuck: {} and {} of {total}", got_s.len(), got_c.len());
+            let mut out = Vec::new();
+            while sent_c < total && c.can_send() && roll() < 60 {
+                out.push(c.send(&sent_c.to_be_bytes(), now).unwrap());
+                sent_c += 1;
+            }
+            out.extend(c.poll(now));
+            hop(out, &mut to_s, &mut roll);
+            let mut out = Vec::new();
+            while sent_s < total && s.can_send() && roll() < 60 {
+                out.push(s.send(&sent_s.to_be_bytes(), now).unwrap());
+                sent_s += 1;
+            }
+            out.extend(s.poll(now));
+            hop(out, &mut to_c, &mut roll);
+            for _ in 0..4 {
+                if let Some(d) = to_s.pop_front() {
+                    match s.receive(&d) {
+                        Ok(r) => got_s.extend(r.payloads.iter().map(|p| u32::from_be_bytes(p[..].try_into().unwrap()))),
+                        Err(e) => assert_eq!(e, Error::Replay, "only repeats are refused"),
+                    }
+                }
+                if let Some(d) = to_c.pop_front() {
+                    match c.receive(&d) {
+                        Ok(r) => got_c.extend(r.payloads.iter().map(|p| u32::from_be_bytes(p[..].try_into().unwrap()))),
+                        Err(e) => assert_eq!(e, Error::Replay, "only repeats are refused"),
+                    }
+                }
+            }
+        }
+        let want: Vec<u32> = (0..total).collect();
+        assert_eq!(got_s, want);
+        assert_eq!(got_c, want);
+    }
+
+    #[test]
+    fn a_full_window_waits_and_silence_is_measured() {
+        let (c, s) = sessions();
+        let (mut c, mut s) = (Reliable::new(c), Reliable::new(s));
+        let sent: Vec<_> = (0..SEND_WINDOW).map(|i| c.send(&[i as u8], 1000).unwrap()).collect();
+        assert!(!c.can_send() && c.send(b"x", 1000).is_none());
+        assert_eq!(c.silent_for(4000), 3000);
+        assert!(c.poll(1100).is_empty(), "nothing is sent again before its time");
+        assert_eq!(c.poll(1250).len(), SEND_WINDOW);
+        let first = s.receive(&sent[0]).unwrap();
+        assert_eq!(first.payloads, alloc::vec![alloc::vec![0u8]]);
+        assert!(first.newest);
+        let ack = s.poll(1300);
+        assert_eq!(ack.len(), 1, "one acknowledgement, and it is not repeated");
+        assert!(s.poll(1300).is_empty());
+        assert!(c.receive(&ack[0]).unwrap().payloads.is_empty());
+        assert!(c.can_send());
+        assert!(s.receive(&[1, 2, 3]).is_err() && s.receive(&[0, 1, 0, 1, 9]).is_err());
+    }
 }
