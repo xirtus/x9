@@ -759,6 +759,7 @@ dependencies = [
  "sxp-crdt",
  "sxp-drive",
  "sxp-ns",
+ "sxp-share",
  "sxp-transport",
  "sxp-ui",
  "sxp-wasm",
@@ -1404,6 +1405,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sxp-share"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "sxp-cap",
+ "sxp-ns",
+ "sxp-wire",
+]
+
+[[package]]
 name = "sxp-transport"
 version = "0.1.0"
 dependencies = [
@@ -1837,9 +1848,14 @@ dependencies = [
 name = "xsh-tools"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "crossterm",
  "getrandom 0.2.17",
  "portable-pty",
+ "sxp-cap",
+ "sxp-ns",
+ "sxp-share",
+ "sxp-wire",
  "xsh",
 ]
 

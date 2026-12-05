@@ -4,8 +4,7 @@
 //! 1. Encrypted UDP + `Noise_IK_25519_ChaChaPoly_BLAKE2s` (`--udp-bind`)
 //! 2. Raw binary SXP WebSocket gateway (`--ws-bind`) with 1 Hz `FLAG_STREAM_PUSH`
 
-mod share_dir;
-use share_dir::ShareDir;
+use sxp_share::ShareDir;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;

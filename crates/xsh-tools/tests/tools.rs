@@ -40,7 +40,8 @@ fn bench(name: &str) -> Bench {
     let client_key = line_of(Command::new(XSH).env("XSH_HOME", &dir).arg("keygen").output().unwrap());
     assert!(server_key.starts_with("xsh-sha384:") && client_key.starts_with("xsh-sha384:") && server_key != client_key);
     std::fs::write(dir.join("authorized"), format!("# who may come in\n{client_key} the test client\n")).unwrap();
-    let mut server = Command::new(XSHD).env("XSH_HOME", &dir).args(["--listen", "127.0.0.1:0"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    std::fs::create_dir_all(dir.join("shared")).unwrap();
+    let mut server = Command::new(XSHD).env("XSH_HOME", &dir).args(["--listen", "127.0.0.1:0", "--share", dir.join("shared").to_str().unwrap()]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut first = String::new();
     let mut said = BufReader::new(server.stdout.take().unwrap());
     said.read_line(&mut first).unwrap();
@@ -276,4 +277,149 @@ fn a_grant_lets_an_unlisted_key_in_and_cannot_be_widened() {
     line_of(xsh(&friend).args(["grant", "--to", &guest_key, "--out", &file("self.grant")]).output().unwrap());
     let out = run(&guest, false, Some(&file("self.grant")));
     assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("needs a grant"));
+}
+
+/// Runs a file command and returns (status, stdout, stderr).
+fn files(b: &Bench, home: &Path, before: &[&str], args: &[&str]) -> (Option<i32>, String, String) {
+    let out = xsh(home).args(before).args(["-p", &b.port, "-k", &b.server_key]).args(args).current_dir(&b.dir).stdin(Stdio::null()).output().unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn files_go_up_and_down_whole_over_tcp_and_udp() {
+    let b = bench("files");
+    let shared = b.dir.join("shared");
+    let data: Vec<u8> = (0..1_500_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+    std::fs::write(b.dir.join("big.bin"), &data).unwrap();
+    std::fs::write(b.dir.join("small.txt"), b"second version").unwrap();
+    for (udp, folder) in [(&[][..], "tcp"), (&["-u"][..], "udp")] {
+        let at = |path: &str| format!("127.0.0.1:{folder}/{path}");
+        let ok = |args: &[&str]| {
+            let (code, out, err) = files(&b, &b.dir, udp, args);
+            assert_eq!(code, Some(0), "{args:?}: {err}");
+            out
+        };
+        ok(&["mkdir", &at("")]);
+        ok(&["put", "big.bin", &at("")]);
+        assert!(std::fs::read(shared.join(folder).join("big.bin")).unwrap() == data, "the file on the server's disk is the one sent");
+        assert_eq!(std::fs::read_dir(shared.join(".x9-stage")).unwrap().count(), 0, "nothing left in the staging folder");
+        ok(&["mkdir", &at("deep")]);
+        ok(&["mv", &at("big.bin"), &format!("{folder}/deep/moved.bin")]);
+        let listing = ok(&["ls", &format!("127.0.0.1:{folder}")]);
+        assert!(listing.contains("deep/") && !listing.contains("big.bin"), "{listing}");
+        let listing = ok(&["ls", &at("deep")]);
+        assert!(listing.contains("1500000  moved.bin"), "{listing}");
+        let back = b.dir.join(format!("back-{folder}.bin"));
+        ok(&["get", &at("deep/moved.bin"), back.to_str().unwrap()]);
+        assert!(std::fs::read(&back).unwrap() == data, "the file came back unchanged");
+
+        // A name that is taken is kept unless --replace is given.
+        std::fs::write(shared.join(folder).join("small.txt"), b"first version").unwrap();
+        let (code, _, err) = files(&b, &b.dir, udp, &["put", "small.txt", &at("small.txt")]);
+        assert_eq!(code, Some(255));
+        assert!(err.contains("already there"), "{err}");
+        assert_eq!(std::fs::read(shared.join(folder).join("small.txt")).unwrap(), b"first version");
+        ok(&["put", "small.txt", &at("small.txt"), "--replace"]);
+        assert_eq!(std::fs::read(shared.join(folder).join("small.txt")).unwrap(), b"second version");
+        assert_eq!(ok(&["get", &at("small.txt"), "-"]), "second version");
+
+        // A folder goes only when empty; nothing reaches outside the shared folder.
+        let (code, _, err) = files(&b, &b.dir, udp, &["rm", &at("deep")]);
+        assert_eq!(code, Some(255));
+        assert!(err.contains("not empty"), "{err}");
+        ok(&["rm", &at("deep/moved.bin")]);
+        ok(&["rm", &at("deep")]);
+        assert!(!shared.join(folder).join("deep").exists());
+        let (code, _, err) = files(&b, &b.dir, udp, &["get", "127.0.0.1:../identity", "-"]);
+        assert_eq!(code, Some(255));
+        assert!(err.contains(".."), "{err}");
+        let (code, _, err) = files(&b, &b.dir, udp, &["get", &at("nothing-here"), "-"]);
+        assert_eq!(code, Some(255));
+        assert!(err.contains("no such file"), "{err}");
+    }
+}
+
+#[test]
+fn an_upload_that_was_cut_off_continues_where_it_stopped() {
+    let b = bench("resume");
+    let shared = b.dir.join("shared");
+    let data: Vec<u8> = (0..700_000u32).map(|i| (i.wrapping_mul(40_503) >> 7) as u8).collect();
+    std::fs::write(b.dir.join("film.bin"), &data).unwrap();
+    // What an interrupted upload leaves behind: the first part, under the name
+    // made from the file's checksum and size.
+    let digest = blake3::hash(&data);
+    let key = format!("{}-{}", &digest.to_hex()[..32], data.len());
+    std::fs::write(shared.join(".x9-stage").join(&key), &data[..400_000]).unwrap();
+    let (code, _, err) = files(&b, &b.dir, &[], &["put", "film.bin", "127.0.0.1:film.bin"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(std::fs::read(shared.join("film.bin")).unwrap() == data);
+    assert!(!shared.join(".x9-stage").join(&key).exists());
+
+    // Staged bytes that are not this file's are thrown away, never linked in.
+    std::fs::remove_file(shared.join("film.bin")).unwrap();
+    let mut wrong = data[..400_000].to_vec();
+    wrong[1000] ^= 1;
+    std::fs::write(shared.join(".x9-stage").join(&key), &wrong).unwrap();
+    let (code, _, err) = files(&b, &b.dir, &[], &["put", "film.bin", "127.0.0.1:film.bin"]);
+    assert_eq!(code, Some(255));
+    assert!(err.contains("nothing was kept") || err.contains("damaged"), "{err}");
+    assert!(!shared.join("film.bin").exists());
+    let (code, _, err) = files(&b, &b.dir, &[], &["put", "film.bin", "127.0.0.1:film.bin"]);
+    assert_eq!(code, Some(0), "the next try starts clean: {err}");
+    assert!(std::fs::read(shared.join("film.bin")).unwrap() == data);
+}
+
+#[test]
+fn a_grant_for_files_holds_to_its_folder_and_rights() {
+    let b = bench("filegrant");
+    let shared = b.dir.join("shared");
+    std::fs::create_dir_all(shared.join("pub")).unwrap();
+    std::fs::write(shared.join("pub/notes.txt"), b"for guests").unwrap();
+    std::fs::write(shared.join("diary.txt"), b"not for guests").unwrap();
+    std::fs::write(b.dir.join("new.txt"), b"from the guest").unwrap();
+    let root = line_of(xsh(&b.dir).arg("fingerprint").output().unwrap());
+    std::fs::write(b.dir.join("roots"), format!("{root} the owner\n")).unwrap();
+    let guest = b.dir.join("guest");
+    let guest_key = line_of(xsh(&guest).arg("keygen").output().unwrap());
+    let file = |name: &str| b.dir.join(name).to_str().unwrap().to_string();
+    let grant = |ops: &str, path: &str, out: &str| line_of(xsh(&b.dir).args(["grant", "--to", &guest_key, "--ops", ops, "--path", path, "--out", &file(out)]).output().unwrap());
+
+    // No grant: no files.
+    let (code, _, err) = files(&b, &guest, &[], &["ls", "127.0.0.1:pub"]);
+    assert_eq!(code, Some(255));
+    assert!(err.contains("needs a grant"), "{err}");
+
+    // Read-only, one folder.
+    grant("r", "/share/pub", "read.grant");
+    let with = |g: &str, args: &[&str]| files(&b, &guest, &["-g", &file(g)], args);
+    let (code, out, err) = with("read.grant", &["get", "127.0.0.1:pub/notes.txt", "-"]);
+    assert_eq!((code, out.as_str()), (Some(0), "for guests"), "{err}");
+    let (code, out, _) = with("read.grant", &["ls", "127.0.0.1:pub"]);
+    assert!(code == Some(0) && out.contains("notes.txt"));
+    for refused in [&["get", "127.0.0.1:diary.txt", "-"][..], &["ls", "127.0.0.1:"], &["put", "new.txt", "127.0.0.1:pub/new.txt"], &["rm", "127.0.0.1:pub/notes.txt"], &["mv", "127.0.0.1:pub/notes.txt", "pub/gone.txt"], &["mkdir", "127.0.0.1:pub/sub"]] {
+        let (code, out, err) = with("read.grant", refused);
+        assert_eq!(code, Some(255), "{refused:?}");
+        assert!(out.is_empty() && err.contains("not allowed"), "{refused:?}: {err}");
+    }
+    assert_eq!(std::fs::read_dir(shared.join("pub")).unwrap().count(), 1, "nothing changed");
+    // It does not run programs either.
+    let out = xsh(&guest).args(["-g", &file("read.grant"), "-p", &b.port, "-k", &b.server_key, "127.0.0.1", "echo", "in"]).stdin(Stdio::null()).output().unwrap();
+    assert!(out.stdout.is_empty() && out.status.code() == Some(255));
+
+    // Read, write and create, but not delete: new files go in, nothing is replaced or removed.
+    grant("rwc", "/share/pub", "add.grant");
+    let (code, _, err) = with("add.grant", &["put", "new.txt", "127.0.0.1:pub/"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(std::fs::read(shared.join("pub/new.txt")).unwrap(), b"from the guest");
+    let (code, _, err) = with("add.grant", &["put", "new.txt", "127.0.0.1:pub/notes.txt", "--replace"]);
+    assert!(code == Some(255) && err.contains("not allowed"), "{err}");
+    assert_eq!(std::fs::read(shared.join("pub/notes.txt")).unwrap(), b"for guests");
+
+    // A grant to run programs gives no files, and one for another place gives none here.
+    grant("x", "/", "run.grant");
+    let (code, _, err) = with("run.grant", &["ls", "127.0.0.1:pub"]);
+    assert!(code == Some(255) && err.contains("no rights to files"), "{err}");
+    grant("r", "/etc", "elsewhere.grant");
+    let (code, _, err) = with("elsewhere.grant", &["ls", "127.0.0.1:pub"]);
+    assert!(code == Some(255) && err.contains("not in the shared folder"), "{err}");
 }

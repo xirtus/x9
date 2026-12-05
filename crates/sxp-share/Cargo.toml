@@ -1,0 +1,14 @@
+[package]
+name = "sxp-share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A folder on disk served as a writable X9 namespace at /share, with staged atomic uploads"
+
+[dependencies]
+sxp-ns.workspace = true
+sxp-wire.workspace = true
+
+[dev-dependencies]
+sxp-cap.workspace = true
+blake3.workspace = true
