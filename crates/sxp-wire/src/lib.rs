@@ -8,6 +8,8 @@
 #[cfg(test)]
 extern crate std;
 
+mod mutate;
+
 /// Magic number `"SXP9"` in little-endian (`0x3950_5853`).
 pub const SXP_MAGIC: u32 = u32::from_le_bytes(*b"SXP9");
 
@@ -53,6 +55,20 @@ pub enum Opcode {
     Clunk = 0x0B,
     Stat = 0x0C,
     HashPut = 0x0D,
+    /// Make a file or directory under a directory fid ([`payload::CreateReq`]).
+    Create = 0x0E,
+    /// Remove a file or empty directory under a directory fid ([`payload::UnlinkReq`]).
+    Unlink = 0x0F,
+    /// Move/rename between directory fids, optionally replacing ([`payload::RenameReq`]).
+    Rename = 0x10,
+    /// Begin or resume a BLAKE3-verified upload to a path ([`payload::StageOpenReq`]).
+    StageOpen = 0x11,
+    /// Append in-order bytes to an open stage ([`payload::StageChunkReq`]).
+    StageChunk = 0x12,
+    /// Verify size + BLAKE3 and atomically link the staged file at its path.
+    CommitPath = 0x13,
+    /// Page through a directory's entries ([`payload::ListReq`], [`payload::DirEntry`]).
+    List = 0x14,
     Error = 0xFF,
 }
 
@@ -72,6 +88,13 @@ impl Opcode {
             0x0B => Some(Self::Clunk),
             0x0C => Some(Self::Stat),
             0x0D => Some(Self::HashPut),
+            0x0E => Some(Self::Create),
+            0x0F => Some(Self::Unlink),
+            0x10 => Some(Self::Rename),
+            0x11 => Some(Self::StageOpen),
+            0x12 => Some(Self::StageChunk),
+            0x13 => Some(Self::CommitPath),
+            0x14 => Some(Self::List),
             0xFF => Some(Self::Error),
             _ => None,
         }
@@ -93,6 +116,14 @@ pub enum Status {
     Unsupported = 8,
     NotModified = 9,
     Revoked = 10,
+    /// The name is already taken (Create, Rename without REPLACE, commit without REPLACE).
+    Exists = 11,
+    /// A directory still holds entries.
+    NotEmpty = 12,
+    /// Staged bytes do not match the announced size or BLAKE3 digest.
+    HashMismatch = 13,
+    /// Out-of-order stage chunk: resend from the server's byte count.
+    WrongOffset = 14,
     Internal = 255,
 }
 
@@ -110,6 +141,10 @@ impl Status {
             8 => Self::Unsupported,
             9 => Self::NotModified,
             10 => Self::Revoked,
+            11 => Self::Exists,
+            12 => Self::NotEmpty,
+            13 => Self::HashMismatch,
+            14 => Self::WrongOffset,
             _ => Self::Internal,
         }
     }
@@ -578,6 +613,7 @@ impl<'a> FrameWriter<'a> {
 /// zero heap allocation.
 pub mod payload {
     use super::WireError;
+    pub use crate::mutate::*;
 
     /// Payload for [`Opcode::Walk`](super::Opcode::Walk):
     /// `[new_fid: u32 LE][utf8 path bytes...]`.

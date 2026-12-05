@@ -108,7 +108,16 @@ Each operation inside the (uncompressed) payload begins with a 16-byte `OpHeader
 | `0x0B` | `Clunk` | Releases `fid` and cancels any associated stream subscription. |
 | `0x0C` | `Stat` | Empty request body → returns fixed 64-byte `NodeStat` (`size: u64`, `mtime: u64`, `etag: [u8; 32]`, `mime: u16` [`MimeType`], `mode: u16` [`node_mode`], `reserved: [u8; 12]`). |
 | `0x0D` | `HashPut` | `HashPutReq` (`[digest: 32B][chunk_index: u32][total_chunks: u32][data...]`, 40 B header + chunk). Uploads content-addressed 64 KiB chunks; final chunk verifies full BLAKE3 root digest. |
+| `0x0E` | `Create` | fid = directory. `CreateReq` (`[kind: u8 (0 file, 1 dir)][name...]`). Needs `c` on the new path; `Exists` if taken. |
+| `0x0F` | `Unlink` | fid = directory. `UnlinkReq` (`[name...]`). Removes a file or empty directory (`NotEmpty` otherwise). Needs `d`. |
+| `0x10` | `Rename` | fid = source directory. `RenameReq` (`[to_dir_fid: u32][flags: u32 (1 = REPLACE)][from_len: u16][from...][to...]`). Atomic. Needs `d` on the source, `c` on the target (and `d` on it when replacing). |
+| `0x11` | `StageOpen` | fid = target directory. `StageOpenReq` (`[digest: 32B BLAKE3][size: u64][flags: u32 (1 = REPLACE)][name...]`) → `StageOpenResp` (`[stage_id: u32][have: u64]`). Starts or resumes an upload; `have` says where to continue. Needs `w`+`c`. |
+| `0x12` | `StageChunk` | fid = stage id. `StageChunkReq` (`[offset: u64][data...]`) → `[have: u64]`. In order only (`WrongOffset` + `have` otherwise); BLAKE3 runs as bytes arrive. |
+| `0x13` | `CommitPath` | fid = stage id, empty body. Checks size + BLAKE3, re-checks rights, then links the staged file at its path in one atomic step: readers see the old file or the whole new one. |
+| `0x14` | `List` | fid = directory. `ListReq` (`[start: u32][max_entries: u32]`, or empty) → `[next: u32 (0 = done)]` + `DirEntry` records (`[kind: u8][size: u64][mtime: u64][name_len: u16][name...]`). Needs `r`. |
 | `0xFF` | `Error` | Structured error status + optional UTF-8 diagnostic. |
+
+Names in `Create`/`Unlink`/`Rename`/`StageOpen` are one path segment under a directory fid: never `/`, `\\`, `.`, `..`, empty, NUL, or over 255 bytes (`payload::valid_name`).
 
 ### 3.4 Status Codes (`Status`)
 
@@ -125,6 +134,10 @@ Each operation inside the (uncompressed) payload begins with a 16-byte `OpHeader
 | `8` | `Unsupported` | Operation not supported by target handler. |
 | `9` | `NotModified` | Conditional `Read` (`CondReadReq`) matched current BLAKE3 ETag; 0-byte body returned. |
 | `10` | `Revoked` | `CapToken` signature was explicitly revoked via `RevocationChecker` / session revocation set. |
+| `11` | `Exists` | The name is already taken (`Create`, `Rename`/`CommitPath` without REPLACE). |
+| `12` | `NotEmpty` | `Unlink` of a directory that still holds entries. |
+| `13` | `HashMismatch` | Staged bytes do not match the announced BLAKE3; the stage is discarded. |
+| `14` | `WrongOffset` | Stage chunk out of order, or commit before all bytes arrived; body = `have: u64`. |
 | `255` | `Internal` | Internal server error. |
 
 ### 3.5 Built-In `#![no_std]` LZ4-Style Block Compression (`flags::COMPRESSED`)
@@ -165,6 +178,7 @@ Each operation inside the (uncompressed) payload begins with a 16-byte `OpHeader
 - **Self-Certifying Identity:** Every node is its 32-byte Ed25519 public key (`NodeId`).
 - **Attenuated `CapToken` (208 bytes):** `issuer (32B) | subject (32B) | rights (u16) | prefix_len (u8) | pad (u8) | pku_domain (u32) | expires_at (u64) | path_prefix (64B) | signature (64B)`.
 - **Monotonic Attenuation & Revocation:** `CapToken::attenuate` enforces strict narrowing of `Rights`, `path_prefix` (blocking `..` traversal), and `expires_at`. `Session` enforces live revocation via `RevocationChecker` (`Status::Revoked`) and tracks per-session `SessionStats` (`frames_in`, `ops_ok`, `ops_err`, `cache_hits`, `bytes_read`, `bytes_written`, `revocations_blocked`).
+- **Rights and `ops=` letters:** `r` read, `w` write, `c` create, `d` delete/rename, `s` stream, `x` exec, `g` delegate (`Rights::from_ops` / `to_ops`). A writable share is `cap://x9/<host>/<subpath>?ops=rwcd&exp=<ts>`; a typo or repeated letter is refused rather than guessed. Namespaces opt into writes through `Namespace::create`/`unlink`/`rename`/`list_dir`/`stage_*` (default: `Unsupported`).
 - **Plan 9 MountTable:** Supports `BindMode::Replace`, `Before`, and `After` union mounts over any `Namespace` implementation.
 
 ---

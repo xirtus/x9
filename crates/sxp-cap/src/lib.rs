@@ -65,7 +65,55 @@ impl Rights {
     pub const STREAM: Self = Self(1 << 2);
     pub const EXEC: Self = Self(1 << 3);
     pub const DELEGATE: Self = Self(1 << 4);
-    pub const ALL: Self = Self(0x001F);
+    /// Make new files and directories (`Create`, the target of `Rename`/`CommitPath`).
+    pub const CREATE: Self = Self(1 << 5);
+    /// Remove or move away (`Unlink`, the source of `Rename`, replacing on commit).
+    pub const DELETE: Self = Self(1 << 6);
+    pub const ALL: Self = Self(0x007F);
+
+    /// Parses the `ops=` letters of a `cap://` URI: `r` read, `w` write, `c` create,
+    /// `d` delete/rename, `s` stream, `x` exec, `g` delegate (grant). Unknown or
+    /// repeated letters are refused, so a typo never widens a share.
+    pub fn from_ops(ops: &str) -> Option<Self> {
+        let mut r = 0u16;
+        for ch in ops.bytes() {
+            let bit = match ch {
+                b'r' => Self::READ.0,
+                b'w' => Self::WRITE.0,
+                b'c' => Self::CREATE.0,
+                b'd' => Self::DELETE.0,
+                b's' => Self::STREAM.0,
+                b'x' => Self::EXEC.0,
+                b'g' => Self::DELEGATE.0,
+                _ => return None,
+            };
+            if r & bit != 0 {
+                return None;
+            }
+            r |= bit;
+        }
+        Some(Self(r))
+    }
+
+    /// The `ops=` letters for these rights, in canonical order `rwcdsxg`.
+    pub fn to_ops(self, out: &mut [u8; 7]) -> &str {
+        let mut n = 0;
+        for (bit, ch) in [
+            (Self::READ, b'r'),
+            (Self::WRITE, b'w'),
+            (Self::CREATE, b'c'),
+            (Self::DELETE, b'd'),
+            (Self::STREAM, b's'),
+            (Self::EXEC, b'x'),
+            (Self::DELEGATE, b'g'),
+        ] {
+            if self.contains(bit) {
+                out[n] = ch;
+                n += 1;
+            }
+        }
+        core::str::from_utf8(&out[..n]).unwrap_or("")
+    }
 
     #[inline]
     pub const fn contains(self, required: Self) -> bool {
@@ -719,4 +767,16 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn ops_letters_round_trip_and_refuse_typos() {
+        let r = Rights::from_ops("rwcd").unwrap();
+        assert!(r.contains(Rights::CREATE) && r.contains(Rights::DELETE) && !r.contains(Rights::DELEGATE));
+        let mut buf = [0u8; 7];
+        assert_eq!(r.to_ops(&mut buf), "rwcd");
+        assert_eq!(Rights::ALL.to_ops(&mut buf), "rwcdsxg");
+        assert_eq!(Rights::from_ops("").unwrap(), Rights::NONE);
+        assert_eq!(Rights::from_ops("rr"), None);
+        assert_eq!(Rights::from_ops("rwX"), None);
+    }
+
 }
