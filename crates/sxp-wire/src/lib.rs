@@ -492,10 +492,7 @@ impl<'a> FrameView<'a> {
                 .checked_add(7)
                 .map(|v| v & !7)
                 .ok_or(WireError::TruncatedPayload)?;
-            if cursor
-                .checked_add(padded)
-                .map_or(true, |end| end > payload.len())
-            {
+            if cursor.checked_add(padded).map_or(true, |end| end > payload.len()) {
                 return Err(WireError::TruncatedPayload);
             }
             cursor += padded;
@@ -871,8 +868,7 @@ pub mod payload {
         }
 
         pub fn encode(&self, dst: &mut [u8]) -> Result<usize, WireError> {
-            let prefix_len =
-                u16::try_from(self.prefix.len()).map_err(|_| WireError::BufferTooSmall)?;
+            let prefix_len = u16::try_from(self.prefix.len()).map_err(|_| WireError::BufferTooSmall)?;
             let len = self.encoded_len();
             if dst.len() < len {
                 return Err(WireError::BufferTooSmall);
@@ -1227,7 +1223,10 @@ pub mod compress {
                 break;
             }
 
-            if in_pos.checked_add(2).map_or(true, |end| end > input.len()) {
+            if in_pos
+                .checked_add(2)
+                .map_or(true, |end| end > input.len())
+            {
                 return Err(WireError::TruncatedPayload);
             }
             let offset = u16::from_le_bytes([input[in_pos], input[in_pos + 1]]) as usize;
@@ -1323,10 +1322,7 @@ pub mod compress {
     /// so [`super::FrameView::parse_and_validate`] can inspect the restored frame identically.
     ///
     /// If [`flags::COMPRESSED`] is not set, copies the frame unchanged.
-    pub fn decompress_frame_payload(
-        frame_bytes: &[u8],
-        dst: &mut [u8],
-    ) -> Result<usize, WireError> {
+    pub fn decompress_frame_payload(frame_bytes: &[u8], dst: &mut [u8]) -> Result<usize, WireError> {
         let mut header = FrameHeader::read_from(frame_bytes)?;
         let payload_len = header.payload_len as usize;
         let total = FRAME_HEADER_LEN
@@ -1367,8 +1363,7 @@ mod tests {
     #[test]
     fn compound_frame_roundtrip_zero_alloc() {
         let mut buf = [0u8; 256];
-        let mut writer =
-            FrameWriter::new(&mut buf, 0xCAFE_BABE, 42, 3, flags::PKU_HANDOFF).unwrap();
+        let mut writer = FrameWriter::new(&mut buf, 0xCAFE_BABE, 42, 3, flags::PKU_HANDOFF).unwrap();
         writer
             .push_op(Opcode::Walk, 1, Status::Ok, b"gpu0/temp")
             .unwrap()
@@ -1404,9 +1399,7 @@ mod tests {
     fn rejects_corrupted_magic_and_truncated_payload() {
         let mut buf = [0u8; 64];
         let mut writer = FrameWriter::new(&mut buf, 1, 1, 0, 0).unwrap();
-        writer
-            .push_op(Opcode::Read, 1, Status::Ok, b"hello")
-            .unwrap();
+        writer.push_op(Opcode::Read, 1, Status::Ok, b"hello").unwrap();
         let len = writer.finish().unwrap();
 
         assert_eq!(
@@ -1432,20 +1425,11 @@ mod tests {
         assert_eq!(n, req.encoded_len());
         assert_eq!(payload::WalkReq::decode(&buf[..n]).unwrap(), req);
 
-        assert_eq!(
-            req.encode(&mut buf[..3]).unwrap_err(),
-            WireError::BufferTooSmall
-        );
-        assert_eq!(
-            payload::WalkReq::decode(&buf[..3]).unwrap_err(),
-            WireError::TruncatedPayload
-        );
+        assert_eq!(req.encode(&mut buf[..3]).unwrap_err(), WireError::BufferTooSmall);
+        assert_eq!(payload::WalkReq::decode(&buf[..3]).unwrap_err(), WireError::TruncatedPayload);
 
         let bad_utf8 = [1, 0, 0, 0, 0xFF, 0xFE];
-        assert_eq!(
-            payload::WalkReq::decode(&bad_utf8).unwrap_err(),
-            WireError::InvalidUtf8
-        );
+        assert_eq!(payload::WalkReq::decode(&bad_utf8).unwrap_err(), WireError::InvalidUtf8);
     }
 
     #[test]
@@ -1459,14 +1443,8 @@ mod tests {
         assert_eq!(n, payload::ReadReq::ENCODED_LEN);
         assert_eq!(payload::ReadReq::decode(&buf[..n]).unwrap(), req);
 
-        assert_eq!(
-            req.encode(&mut buf[..7]).unwrap_err(),
-            WireError::BufferTooSmall
-        );
-        assert_eq!(
-            payload::ReadReq::decode(&buf[..7]).unwrap_err(),
-            WireError::TruncatedPayload
-        );
+        assert_eq!(req.encode(&mut buf[..7]).unwrap_err(), WireError::BufferTooSmall);
+        assert_eq!(payload::ReadReq::decode(&buf[..7]).unwrap_err(), WireError::TruncatedPayload);
     }
 
     #[test]
@@ -1480,14 +1458,8 @@ mod tests {
         assert_eq!(n, payload::StreamSubReq::ENCODED_LEN);
         assert_eq!(payload::StreamSubReq::decode(&buf[..n]).unwrap(), req);
 
-        assert_eq!(
-            req.encode(&mut buf[..4]).unwrap_err(),
-            WireError::BufferTooSmall
-        );
-        assert_eq!(
-            payload::StreamSubReq::decode(&buf[..4]).unwrap_err(),
-            WireError::TruncatedPayload
-        );
+        assert_eq!(req.encode(&mut buf[..4]).unwrap_err(), WireError::BufferTooSmall);
+        assert_eq!(payload::StreamSubReq::decode(&buf[..4]).unwrap_err(), WireError::TruncatedPayload);
     }
 
     #[test]
@@ -1501,14 +1473,8 @@ mod tests {
         assert_eq!(n, payload::HashFetchReq::ENCODED_LEN);
         assert_eq!(payload::HashFetchReq::decode(&buf[..n]).unwrap(), req);
 
-        assert_eq!(
-            req.encode(&mut buf[..35]).unwrap_err(),
-            WireError::BufferTooSmall
-        );
-        assert_eq!(
-            payload::HashFetchReq::decode(&buf[..35]).unwrap_err(),
-            WireError::TruncatedPayload
-        );
+        assert_eq!(req.encode(&mut buf[..35]).unwrap_err(), WireError::BufferTooSmall);
+        assert_eq!(payload::HashFetchReq::decode(&buf[..35]).unwrap_err(), WireError::TruncatedPayload);
     }
 
     #[test]
@@ -1524,14 +1490,8 @@ mod tests {
         assert_eq!(n, resp.encoded_len());
         assert_eq!(payload::HashChunkResp::decode(&buf[..n]).unwrap(), resp);
 
-        assert_eq!(
-            resp.encode(&mut buf[..39]).unwrap_err(),
-            WireError::BufferTooSmall
-        );
-        assert_eq!(
-            payload::HashChunkResp::decode(&buf[..39]).unwrap_err(),
-            WireError::TruncatedPayload
-        );
+        assert_eq!(resp.encode(&mut buf[..39]).unwrap_err(), WireError::BufferTooSmall);
+        assert_eq!(payload::HashChunkResp::decode(&buf[..39]).unwrap_err(), WireError::TruncatedPayload);
     }
 
     #[test]
@@ -1545,20 +1505,11 @@ mod tests {
         assert_eq!(n, act.encoded_len());
         assert_eq!(payload::UiActionPayload::decode(&buf[..n]).unwrap(), act);
 
-        assert_eq!(
-            act.encode(&mut buf[..3]).unwrap_err(),
-            WireError::BufferTooSmall
-        );
-        assert_eq!(
-            payload::UiActionPayload::decode(&buf[..3]).unwrap_err(),
-            WireError::TruncatedPayload
-        );
+        assert_eq!(act.encode(&mut buf[..3]).unwrap_err(), WireError::BufferTooSmall);
+        assert_eq!(payload::UiActionPayload::decode(&buf[..3]).unwrap_err(), WireError::TruncatedPayload);
 
         let bad_utf8 = [99, 0, 0, 0, 0x80];
-        assert_eq!(
-            payload::UiActionPayload::decode(&bad_utf8).unwrap_err(),
-            WireError::InvalidUtf8
-        );
+        assert_eq!(payload::UiActionPayload::decode(&bad_utf8).unwrap_err(), WireError::InvalidUtf8);
     }
 
     #[test]
@@ -1702,11 +1653,7 @@ mod tests {
 
     impl Xorshift64 {
         fn new(seed: u64) -> Self {
-            Self(if seed == 0 {
-                0x9E37_79B9_7F4A_7C15
-            } else {
-                seed
-            })
+            Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
         }
 
         #[inline]
@@ -1757,10 +1704,7 @@ mod tests {
         // 3. Overlapping RLE copy (offset == 1, length > 500 -> multiple 255 match extension bytes)
         let rle = std::vec![b'A'; 1024];
         let c = compress::compress_block(&rle, &mut comp).unwrap();
-        assert!(
-            c < 32,
-            "1024 repeated bytes should compress to < 32 bytes, got {c}"
-        );
+        assert!(c < 32, "1024 repeated bytes should compress to < 32 bytes, got {c}");
         let d = compress::decompress_block(&comp[..c], &mut decomp).unwrap();
         assert_eq!(&decomp[..d], rle.as_slice());
 
@@ -1813,8 +1757,8 @@ mod tests {
     #[test]
     fn compress_and_decompress_frame_payload_roundtrip_and_threshold() {
         // Compressible payload > 128 bytes -> sets flags::COMPRESSED
-        let body =
-            b"{\"metric\":\"rtx5090_temp\",\"value\":\"64C\",\"host\":\"beau-5090\"}\n".repeat(16);
+        let body = b"{\"metric\":\"rtx5090_temp\",\"value\":\"64C\",\"host\":\"beau-5090\"}\n"
+            .repeat(16);
         let mut raw_frame = std::vec![0u8; 4096];
         let mut w = FrameWriter::new(&mut raw_frame, 0x1234, 77, 5, flags::RESPONSE).unwrap();
         w.push_op(Opcode::Read, 10, Status::Ok, &body).unwrap();
@@ -1843,12 +1787,9 @@ mod tests {
         let small_len = sw.finish().unwrap();
 
         let mut out_small = [0u8; 128];
-        let out_small_len =
-            compress_frame_payload(&small_frame[..small_len], &mut out_small).unwrap();
+        let out_small_len = compress_frame_payload(&small_frame[..small_len], &mut out_small).unwrap();
         assert_eq!(out_small_len, small_len);
-        assert!(!FrameHeader::read_from(&out_small[..out_small_len])
-            .unwrap()
-            .is_compressed());
+        assert!(!FrameHeader::read_from(&out_small[..out_small_len]).unwrap().is_compressed());
         assert_eq!(&out_small[..out_small_len], &small_frame[..small_len]);
     }
 

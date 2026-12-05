@@ -115,43 +115,17 @@ pub trait Namespace {
         let dir = normalize_path(path);
         let mut out: BTreeMap<String, DirListing> = BTreeMap::new();
         for full in self.list(&dir) {
-            let rest = if dir == "/" {
-                full.trim_start_matches('/')
-            } else {
-                match full.strip_prefix(dir.as_str()) {
-                    Some(r) => r.trim_start_matches('/'),
-                    None => continue,
-                }
-            };
-            if rest.is_empty() {
-                continue;
-            }
+            let rest = if dir == "/" { full.trim_start_matches('/') } else { match full.strip_prefix(dir.as_str()) { Some(r) => r.trim_start_matches('/'), None => continue } };
+            if rest.is_empty() { continue; }
             match rest.split_once('/') {
-                Some((child, _)) => {
-                    out.entry(child.to_string()).or_insert(DirListing {
-                        name: child.to_string(),
-                        kind: sxp_wire::payload::node_kind::DIR,
-                        size: 0,
-                        mtime: 0,
-                    });
-                }
+                Some((child, _)) => { out.entry(child.to_string()).or_insert(DirListing { name: child.to_string(), kind: sxp_wire::payload::node_kind::DIR, size: 0, mtime: 0 }); }
                 None => {
                     let st = self.stat(&full).ok();
-                    out.insert(
-                        rest.to_string(),
-                        DirListing {
-                            name: rest.to_string(),
-                            kind: sxp_wire::payload::node_kind::FILE,
-                            size: st.map_or(0, |s| s.size),
-                            mtime: st.map_or(0, |s| s.mtime),
-                        },
-                    );
+                    out.insert(rest.to_string(), DirListing { name: rest.to_string(), kind: sxp_wire::payload::node_kind::FILE, size: st.map_or(0, |s| s.size), mtime: st.map_or(0, |s| s.mtime) });
                 }
             }
         }
-        if out.is_empty() && !self.exists(&dir) && dir != "/" {
-            return Err(NsError::NotFound);
-        }
+        if out.is_empty() && !self.exists(&dir) && dir != "/" { return Err(NsError::NotFound); }
         Ok(out.into_values().collect())
     }
     /// Bytes already held for staged upload `key` (0 if none).
@@ -343,22 +317,12 @@ impl Namespace for MemNamespace {
             return Err(NsError::Exists);
         }
         let moved = |k: &str| alloc::format!("{}{}", to, &k[from.len()..]);
-        let files: Vec<String> = self
-            .files
-            .keys()
-            .filter(|k| path_matches_prefix(k, &from))
-            .cloned()
-            .collect();
+        let files: Vec<String> = self.files.keys().filter(|k| path_matches_prefix(k, &from)).cloned().collect();
         for k in files {
             let v = self.files.remove(&k).unwrap();
             self.files.insert(moved(&k), v);
         }
-        let dirs: Vec<String> = self
-            .dirs
-            .iter()
-            .filter(|k| path_matches_prefix(k, &from))
-            .cloned()
-            .collect();
+        let dirs: Vec<String> = self.dirs.iter().filter(|k| path_matches_prefix(k, &from)).cloned().collect();
         for k in dirs {
             self.dirs.remove(&k);
             self.dirs.insert(moved(&k));
@@ -369,48 +333,22 @@ impl Namespace for MemNamespace {
     fn list_dir(&self, path: &str) -> Result<Vec<DirListing>, NsError> {
         let dir = normalize_path(path);
         if dir != "/" && !self.is_dir(&dir) {
-            return Err(if self.files.contains_key(&dir) {
-                NsError::InvalidFid
-            } else {
-                NsError::NotFound
-            });
+            return Err(if self.files.contains_key(&dir) { NsError::InvalidFid } else { NsError::NotFound });
         }
         let mut out: BTreeMap<String, DirListing> = BTreeMap::new();
         let child = |k: &str| -> Option<(String, bool)> {
-            let rest = if dir == "/" {
-                k.strip_prefix('/')?
-            } else {
-                k.strip_prefix(dir.as_str())?.strip_prefix('/')?
-            };
-            match rest.split_once('/') {
-                Some((c, _)) => Some((c.into(), true)),
-                None if !rest.is_empty() => Some((rest.into(), false)),
-                None => None,
-            }
+            let rest = if dir == "/" { k.strip_prefix('/')? } else { k.strip_prefix(dir.as_str())?.strip_prefix('/')? };
+            match rest.split_once('/') { Some((c, _)) => Some((c.into(), true)), None if !rest.is_empty() => Some((rest.into(), false)), None => None }
         };
         for (k, v) in &self.files {
             if let Some((name, is_dir)) = child(k) {
-                let kind = if is_dir {
-                    sxp_wire::payload::node_kind::DIR
-                } else {
-                    sxp_wire::payload::node_kind::FILE
-                };
-                out.entry(name.clone()).or_insert(DirListing {
-                    name,
-                    kind,
-                    size: if is_dir { 0 } else { v.len() as u64 },
-                    mtime: 0,
-                });
+                let kind = if is_dir { sxp_wire::payload::node_kind::DIR } else { sxp_wire::payload::node_kind::FILE };
+                out.entry(name.clone()).or_insert(DirListing { name, kind, size: if is_dir { 0 } else { v.len() as u64 }, mtime: 0 });
             }
         }
         for k in &self.dirs {
             if let Some((name, _)) = child(k) {
-                out.entry(name.clone()).or_insert(DirListing {
-                    name,
-                    kind: sxp_wire::payload::node_kind::DIR,
-                    size: 0,
-                    mtime: 0,
-                });
+                out.entry(name.clone()).or_insert(DirListing { name, kind: sxp_wire::payload::node_kind::DIR, size: 0, mtime: 0 });
             }
         }
         Ok(out.into_values().collect())
@@ -447,12 +385,7 @@ impl Namespace for MemNamespace {
 impl MemNamespace {
     /// Made with `create`, or holding at least one file.
     fn is_dir(&self, key: &str) -> bool {
-        key == "/"
-            || self.dirs.contains(key)
-            || self
-                .files
-                .keys()
-                .any(|k| k != key && path_matches_prefix(k, key))
+        key == "/" || self.dirs.contains(key) || self.files.keys().any(|k| k != key && path_matches_prefix(k, key))
     }
 }
 
@@ -737,62 +670,27 @@ impl<N: Namespace> Session<N> {
                     let req = match AttachReq::decode(op.body) {
                         Ok(r) => r,
                         Err(_) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Attach,
-                                fid,
-                                Status::InvalidFrame,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Attach, fid, Status::InvalidFrame, &[])?;
                             continue;
                         }
                     };
                     let token = match CapToken::from_bytes(req.token_bytes) {
                         Ok(t) => t,
                         Err(_) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Attach,
-                                fid,
-                                Status::InvalidFrame,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Attach, fid, Status::InvalidFrame, &[])?;
                             continue;
                         }
                     };
                     if token.verify_signature().is_err() {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::Attach,
-                            fid,
-                            Status::PermissionDenied,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::Attach, fid, Status::PermissionDenied, &[])?;
                         continue;
                     }
                     if self.is_token_revoked(&token) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::Attach,
-                            fid,
-                            Status::Revoked,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::Attach, fid, Status::Revoked, &[])?;
                         continue;
                     }
                     if token.expires_at != 0 && now_secs > token.expires_at {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::Attach,
-                            fid,
-                            Status::CapExpired,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::Attach, fid, Status::CapExpired, &[])?;
                         continue;
                     }
                     self.cap = token;
@@ -800,26 +698,12 @@ impl<N: Namespace> Session<N> {
                     self.fids.insert(0, "/".to_string());
                     self.subscriptions.clear();
                     let pku_bytes = self.cap.pku_domain.to_le_bytes();
-                    push_op_counted(
-                        &mut writer,
-                        &mut self.stats,
-                        Opcode::Attach,
-                        fid,
-                        Status::Ok,
-                        &pku_bytes,
-                    )?;
+                    push_op_counted(&mut writer, &mut self.stats, Opcode::Attach, fid, Status::Ok, &pku_bytes)?;
                 }
                 Opcode::Walk => {
                     // Body format: [new_fid: u32 LE][utf8 path...]
                     if op.body.len() < 4 {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::Walk,
-                            fid,
-                            Status::InvalidFrame,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::Walk, fid, Status::InvalidFrame, &[])?;
                         continue;
                     }
                     let new_fid =
@@ -827,40 +711,19 @@ impl<N: Namespace> Session<N> {
                     let rel = match core::str::from_utf8(&op.body[4..]) {
                         Ok(s) => s,
                         Err(_) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Walk,
-                                fid,
-                                Status::InvalidFrame,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Walk, fid, Status::InvalidFrame, &[])?;
                             continue;
                         }
                     };
                     let base = match self.fids.get(&fid) {
                         Some(p) => p.as_str(),
                         None => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Walk,
-                                fid,
-                                Status::InvalidFid,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Walk, fid, Status::InvalidFid, &[])?;
                             continue;
                         }
                     };
                     if self.is_token_revoked(&self.cap) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::Walk,
-                            new_fid,
-                            Status::Revoked,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::Walk, new_fid, Status::Revoked, &[])?;
                         continue;
                     }
                     let target = join_path(base, rel);
@@ -879,44 +742,21 @@ impl<N: Namespace> Session<N> {
                         continue;
                     }
                     if !self.namespace.exists(&target) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::Walk,
-                            new_fid,
-                            Status::NotFound,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::Walk, new_fid, Status::NotFound, &[])?;
                         continue;
                     }
                     self.fids.insert(new_fid, target);
-                    push_op_counted(
-                        &mut writer,
-                        &mut self.stats,
-                        Opcode::Walk,
-                        new_fid,
-                        Status::Ok,
-                        &[],
-                    )?;
+                    push_op_counted(&mut writer, &mut self.stats, Opcode::Walk, new_fid, Status::Ok, &[])?;
                 }
                 Opcode::Read => {
                     // Body format:
                     // - 8 bytes:  ReadReq { offset: u32 LE, max_len: u32 LE }
                     // - 40 bytes: CondReadReq { offset: u32 LE, max_len: u32 LE, if_none_match: [u8; 32] }
-                    let (offset, max_len, if_none_match) = if op.body.len()
-                        == CondReadReq::ENCODED_LEN
-                    {
+                    let (offset, max_len, if_none_match) = if op.body.len() == CondReadReq::ENCODED_LEN {
                         match CondReadReq::decode(op.body) {
                             Ok(r) => (r.offset as usize, r.max_len as usize, Some(r.if_none_match)),
                             Err(_) => {
-                                push_op_counted(
-                                    &mut writer,
-                                    &mut self.stats,
-                                    Opcode::Read,
-                                    fid,
-                                    Status::InvalidFrame,
-                                    &[],
-                                )?;
+                                push_op_counted(&mut writer, &mut self.stats, Opcode::Read, fid, Status::InvalidFrame, &[])?;
                                 continue;
                             }
                         }
@@ -929,39 +769,18 @@ impl<N: Namespace> Session<N> {
                                 as usize;
                         (offset, max_len, None)
                     } else {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::Read,
-                            fid,
-                            Status::InvalidFrame,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::Read, fid, Status::InvalidFrame, &[])?;
                         continue;
                     };
                     let path = match self.fids.get(&fid) {
                         Some(p) => p.clone(),
                         None => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Read,
-                                fid,
-                                Status::InvalidFid,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Read, fid, Status::InvalidFid, &[])?;
                             continue;
                         }
                     };
                     if self.is_token_revoked(&self.cap) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::Read,
-                            fid,
-                            Status::Revoked,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::Read, fid, Status::Revoked, &[])?;
                         continue;
                     }
                     if let Err(e) =
@@ -981,51 +800,23 @@ impl<N: Namespace> Session<N> {
                     if let Some(expected_etag) = if_none_match {
                         match self.namespace.stat(&path) {
                             Ok(st) if st.etag == expected_etag => {
-                                push_op_counted(
-                                    &mut writer,
-                                    &mut self.stats,
-                                    Opcode::Read,
-                                    fid,
-                                    Status::NotModified,
-                                    &[],
-                                )?;
+                                push_op_counted(&mut writer, &mut self.stats, Opcode::Read, fid, Status::NotModified, &[])?;
                                 continue;
                             }
                             Ok(_) => {}
                             Err(e) => {
-                                push_op_counted(
-                                    &mut writer,
-                                    &mut self.stats,
-                                    Opcode::Read,
-                                    fid,
-                                    e.to_wire_status(),
-                                    &[],
-                                )?;
+                                push_op_counted(&mut writer, &mut self.stats, Opcode::Read, fid, e.to_wire_status(), &[])?;
                                 continue;
                             }
                         }
                     }
                     match self.namespace.read(&path, offset, max_len) {
                         Ok(data) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Read,
-                                fid,
-                                Status::Ok,
-                                &data,
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Read, fid, Status::Ok, &data)?;
                             self.stats.bytes_read += data.len() as u64;
                         }
                         Err(e) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Read,
-                                fid,
-                                e.to_wire_status(),
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Read, fid, e.to_wire_status(), &[])?;
                         }
                     }
                 }
@@ -1033,26 +824,12 @@ impl<N: Namespace> Session<N> {
                     let path = match self.fids.get(&fid) {
                         Some(p) => p.clone(),
                         None => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Write,
-                                fid,
-                                Status::InvalidFid,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Write, fid, Status::InvalidFid, &[])?;
                             continue;
                         }
                     };
                     if self.is_token_revoked(&self.cap) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::Write,
-                            fid,
-                            Status::Revoked,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::Write, fid, Status::Revoked, &[])?;
                         continue;
                     }
                     if let Err(e) =
@@ -1072,25 +849,11 @@ impl<N: Namespace> Session<N> {
                     match self.namespace.write(&path, op.body) {
                         Ok(n) => {
                             let written = (n as u32).to_le_bytes();
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Write,
-                                fid,
-                                Status::Ok,
-                                &written,
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Write, fid, Status::Ok, &written)?;
                             self.stats.bytes_written += n as u64;
                         }
                         Err(e) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Write,
-                                fid,
-                                e.to_wire_status(),
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Write, fid, e.to_wire_status(), &[])?;
                         }
                     }
                 }
@@ -1098,26 +861,12 @@ impl<N: Namespace> Session<N> {
                     let path = match self.fids.get(&fid) {
                         Some(p) => p.clone(),
                         None => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Stat,
-                                fid,
-                                Status::InvalidFid,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Stat, fid, Status::InvalidFid, &[])?;
                             continue;
                         }
                     };
                     if self.is_token_revoked(&self.cap) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::Stat,
-                            fid,
-                            Status::Revoked,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::Stat, fid, Status::Revoked, &[])?;
                         continue;
                     }
                     if let Err(e) =
@@ -1138,24 +887,10 @@ impl<N: Namespace> Session<N> {
                         Ok(st) => {
                             let mut encoded = [0u8; NodeStat::ENCODED_LEN];
                             st.encode(&mut encoded)?;
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Stat,
-                                fid,
-                                Status::Ok,
-                                &encoded,
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Stat, fid, Status::Ok, &encoded)?;
                         }
                         Err(e) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::Stat,
-                                fid,
-                                e.to_wire_status(),
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::Stat, fid, e.to_wire_status(), &[])?;
                         }
                     }
                 }
@@ -1166,14 +901,7 @@ impl<N: Namespace> Session<N> {
                         match StreamSubReq::decode(op.body) {
                             Ok(req) => (req.interval_ms, req.flags),
                             Err(_) => {
-                                push_op_counted(
-                                    &mut writer,
-                                    &mut self.stats,
-                                    Opcode::StreamSub,
-                                    fid,
-                                    Status::InvalidFrame,
-                                    &[],
-                                )?;
+                                push_op_counted(&mut writer, &mut self.stats, Opcode::StreamSub, fid, Status::InvalidFrame, &[])?;
                                 continue;
                             }
                         }
@@ -1181,26 +909,12 @@ impl<N: Namespace> Session<N> {
                     let path = match self.fids.get(&fid) {
                         Some(p) => p.clone(),
                         None => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::StreamSub,
-                                fid,
-                                Status::InvalidFid,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::StreamSub, fid, Status::InvalidFid, &[])?;
                             continue;
                         }
                     };
                     if self.is_token_revoked(&self.cap) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::StreamSub,
-                            fid,
-                            Status::Revoked,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::StreamSub, fid, Status::Revoked, &[])?;
                         continue;
                     }
                     if let Err(e) =
@@ -1227,62 +941,27 @@ impl<N: Namespace> Session<N> {
                         },
                     );
                     let initial = self.namespace.read(&path, 0, 4096).unwrap_or_default();
-                    push_op_counted(
-                        &mut writer,
-                        &mut self.stats,
-                        Opcode::StreamSub,
-                        fid,
-                        Status::Ok,
-                        &initial,
-                    )?;
+                    push_op_counted(&mut writer, &mut self.stats, Opcode::StreamSub, fid, Status::Ok, &initial)?;
                     self.stats.bytes_read += initial.len() as u64;
                 }
                 Opcode::CapGrant => {
                     let req = match CapGrantReq::decode(op.body) {
                         Ok(r) => r,
                         Err(_) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::CapGrant,
-                                fid,
-                                Status::InvalidFrame,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::CapGrant, fid, Status::InvalidFrame, &[])?;
                             continue;
                         }
                     };
                     if self.is_token_revoked(&self.cap) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::CapGrant,
-                            fid,
-                            Status::Revoked,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::CapGrant, fid, Status::Revoked, &[])?;
                         continue;
                     }
                     if self.cap.expires_at != 0 && now_secs > self.cap.expires_at {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::CapGrant,
-                            fid,
-                            Status::CapExpired,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::CapGrant, fid, Status::CapExpired, &[])?;
                         continue;
                     }
                     if self.cap.pku_domain != 0 && self.cap.pku_domain != view.header.pku_domain {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::CapGrant,
-                            fid,
-                            Status::PkuViolation,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::CapGrant, fid, Status::PkuViolation, &[])?;
                         continue;
                     }
                     let mut child = match self.cap.attenuate(
@@ -1308,83 +987,34 @@ impl<N: Namespace> Session<N> {
                         signer.sign(&mut child);
                     }
                     let token_bytes = child.to_bytes();
-                    push_op_counted(
-                        &mut writer,
-                        &mut self.stats,
-                        Opcode::CapGrant,
-                        fid,
-                        Status::Ok,
-                        &token_bytes,
-                    )?;
+                    push_op_counted(&mut writer, &mut self.stats, Opcode::CapGrant, fid, Status::Ok, &token_bytes)?;
                 }
                 Opcode::HashFetch => {
                     let req = match HashFetchReq::decode(op.body) {
                         Ok(r) => r,
                         Err(_) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::HashChunk,
-                                fid,
-                                Status::InvalidFrame,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::HashChunk, fid, Status::InvalidFrame, &[])?;
                             continue;
                         }
                     };
                     if self.is_token_revoked(&self.cap) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::HashChunk,
-                            fid,
-                            Status::Revoked,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::HashChunk, fid, Status::Revoked, &[])?;
                         continue;
                     }
                     if self.cap.expires_at != 0 && now_secs > self.cap.expires_at {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::HashChunk,
-                            fid,
-                            Status::CapExpired,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::HashChunk, fid, Status::CapExpired, &[])?;
                         continue;
                     }
                     if self.cap.pku_domain != 0 && self.cap.pku_domain != view.header.pku_domain {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::HashChunk,
-                            fid,
-                            Status::PkuViolation,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::HashChunk, fid, Status::PkuViolation, &[])?;
                         continue;
                     }
                     if !self.cap.rights.contains(Rights::READ) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::HashChunk,
-                            fid,
-                            Status::PermissionDenied,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::HashChunk, fid, Status::PermissionDenied, &[])?;
                         continue;
                     }
                     let Some(ref provider) = self.blob_provider else {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::HashChunk,
-                            fid,
-                            Status::Unsupported,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::HashChunk, fid, Status::Unsupported, &[])?;
                         continue;
                     };
                     match provider.get_chunk(&req.digest, req.chunk_index) {
@@ -1397,25 +1027,11 @@ impl<N: Namespace> Session<N> {
                             };
                             let mut encoded = vec![0u8; resp.encoded_len()];
                             resp.encode(&mut encoded)?;
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::HashChunk,
-                                fid,
-                                Status::Ok,
-                                &encoded,
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::HashChunk, fid, Status::Ok, &encoded)?;
                             self.stats.bytes_read += data.len() as u64;
                         }
                         None => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::HashChunk,
-                                fid,
-                                Status::NotFound,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::HashChunk, fid, Status::NotFound, &[])?;
                         }
                     }
                 }
@@ -1423,34 +1039,18 @@ impl<N: Namespace> Session<N> {
                     let req = match HashPutReq::decode(op.body) {
                         Ok(r) => r,
                         Err(_) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::HashPut,
-                                fid,
-                                Status::InvalidFrame,
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::HashPut, fid, Status::InvalidFrame, &[])?;
                             continue;
                         }
                     };
                     if self.is_token_revoked(&self.cap) {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::HashPut,
-                            fid,
-                            Status::Revoked,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::HashPut, fid, Status::Revoked, &[])?;
                         continue;
                     }
-                    if let Err(e) = self.cap.authorize(
-                        "/blobs",
-                        Rights::WRITE,
-                        view.header.pku_domain,
-                        now_secs,
-                    ) {
+                    if let Err(e) =
+                        self.cap
+                            .authorize("/blobs", Rights::WRITE, view.header.pku_domain, now_secs)
+                    {
                         push_op_counted(
                             &mut writer,
                             &mut self.stats,
@@ -1462,14 +1062,7 @@ impl<N: Namespace> Session<N> {
                         continue;
                     }
                     let Some(ref blob_writer) = self.blob_writer else {
-                        push_op_counted(
-                            &mut writer,
-                            &mut self.stats,
-                            Opcode::HashPut,
-                            fid,
-                            Status::Unsupported,
-                            &[],
-                        )?;
+                        push_op_counted(&mut writer, &mut self.stats, Opcode::HashPut, fid, Status::Unsupported, &[])?;
                         continue;
                     };
                     match blob_writer.put_chunk(
@@ -1480,39 +1073,18 @@ impl<N: Namespace> Session<N> {
                     ) {
                         Ok(completed) => {
                             let flag = [u8::from(completed)];
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::HashPut,
-                                fid,
-                                Status::Ok,
-                                &flag,
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::HashPut, fid, Status::Ok, &flag)?;
                             self.stats.bytes_written += req.data.len() as u64;
                         }
                         Err(e) => {
-                            push_op_counted(
-                                &mut writer,
-                                &mut self.stats,
-                                Opcode::HashPut,
-                                fid,
-                                e.to_wire_status(),
-                                &[],
-                            )?;
+                            push_op_counted(&mut writer, &mut self.stats, Opcode::HashPut, fid, e.to_wire_status(), &[])?;
                         }
                     }
                 }
                 Opcode::Clunk => {
                     self.fids.remove(&fid);
                     self.subscriptions.remove(&fid);
-                    push_op_counted(
-                        &mut writer,
-                        &mut self.stats,
-                        Opcode::Clunk,
-                        fid,
-                        Status::Ok,
-                        &[],
-                    )?;
+                    push_op_counted(&mut writer, &mut self.stats, Opcode::Clunk, fid, Status::Ok, &[])?;
                 }
                 Opcode::Create
                 | Opcode::Unlink
@@ -1521,19 +1093,11 @@ impl<N: Namespace> Session<N> {
                 | Opcode::StageOpen
                 | Opcode::StageChunk
                 | Opcode::CommitPath => {
-                    let (status, body) =
-                        self.mutate(opcode, fid, op.body, view.header.pku_domain, now_secs);
+                    let (status, body) = self.mutate(opcode, fid, op.body, view.header.pku_domain, now_secs);
                     push_op_counted(&mut writer, &mut self.stats, opcode, fid, status, &body)?;
                 }
                 _ => {
-                    push_op_counted(
-                        &mut writer,
-                        &mut self.stats,
-                        opcode,
-                        fid,
-                        Status::Unsupported,
-                        &[],
-                    )?;
+                    push_op_counted(&mut writer, &mut self.stats, opcode, fid, Status::Unsupported, &[])?;
                 }
             }
         }
@@ -1681,9 +1245,7 @@ mod tests {
         let req_len = w.finish().unwrap();
 
         let mut resp_buf = [0u8; 512];
-        let resp_len = session
-            .dispatch(&req_buf[..req_len], &mut resp_buf, 1_500)
-            .unwrap();
+        let resp_len = session.dispatch(&req_buf[..req_len], &mut resp_buf, 1_500).unwrap();
 
         let resp = FrameView::parse_and_validate(&resp_buf[..resp_len]).unwrap();
         let ops: Vec<_> = resp.ops().collect();
@@ -1692,10 +1254,7 @@ mod tests {
         assert_eq!(Status::from_u16(ops[1].header.status), Status::Ok);
         assert_eq!(Status::from_u16(ops[2].header.status), Status::Ok);
         // Wallet access is rejected at the capability boundary!
-        assert_eq!(
-            Status::from_u16(ops[3].header.status),
-            Status::PermissionDenied
-        );
+        assert_eq!(Status::from_u16(ops[3].header.status), Status::PermissionDenied);
 
         // Decode the zero-copy binary UI tree returned by Read!
         let ui_view = UiTreeView::parse(ops[1].body).unwrap();
@@ -1774,9 +1333,16 @@ mod tests {
             digest,
             chunks: vec![b"chunk-zero".to_vec(), b"chunk-one".to_vec()],
         };
-        let cap = CapToken::mint(NodeId([1u8; 32]), NodeId::ANY, Rights::READ, 0, 0, "/").unwrap();
-        let mut session =
-            Session::new(cap, MemNamespace::new()).with_blob_provider(Box::new(provider));
+        let cap = CapToken::mint(
+            NodeId([1u8; 32]),
+            NodeId::ANY,
+            Rights::READ,
+            0,
+            0,
+            "/",
+        )
+        .unwrap();
+        let mut session = Session::new(cap, MemNamespace::new()).with_blob_provider(Box::new(provider));
 
         let mut req_buf = [0u8; 256];
         let mut w = FrameWriter::new(&mut req_buf, 1, 10, 0, 0).unwrap();
@@ -1804,9 +1370,7 @@ mod tests {
         let req_len = w.finish().unwrap();
 
         let mut resp_buf = [0u8; 512];
-        let resp_len = session
-            .dispatch(&req_buf[..req_len], &mut resp_buf, 0)
-            .unwrap();
+        let resp_len = session.dispatch(&req_buf[..req_len], &mut resp_buf, 0).unwrap();
 
         let resp = FrameView::parse_and_validate(&resp_buf[..resp_len]).unwrap();
         let ops: Vec<_> = resp.ops().collect();
@@ -1862,9 +1426,7 @@ mod tests {
         let req_len = w.finish().unwrap();
 
         let mut resp_buf = [0u8; 256];
-        let resp_len = session
-            .dispatch(&req_buf[..req_len], &mut resp_buf, 0)
-            .unwrap();
+        let resp_len = session.dispatch(&req_buf[..req_len], &mut resp_buf, 0).unwrap();
 
         let resp = FrameView::parse_and_validate(&resp_buf[..resp_len]).unwrap();
         let ops: Vec<_> = resp.ops().collect();
@@ -2031,8 +1593,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut session = Session::new(root_cap, MemNamespace::new())
-            .with_cap_signer(Box::new(TestCapSigner(signing_key)));
+        let mut session =
+            Session::new(root_cap, MemNamespace::new()).with_cap_signer(Box::new(TestCapSigner(signing_key)));
 
         // 1. Valid attenuation: READ only, /gpu0/temp, expires 1_500.
         let grant_ok = CapGrantReq {
@@ -2066,27 +1628,22 @@ mod tests {
 
         let mut req_buf = [0u8; 512];
         let mut w = FrameWriter::new(&mut req_buf, 2, 1, 5, 0).unwrap();
-        w.push_op(
-            Opcode::CapGrant,
-            0,
-            Status::Ok,
-            &grant_ok_buf[..grant_ok_len],
-        )
-        .unwrap()
-        .push_op(
-            Opcode::CapGrant,
-            0,
-            Status::Ok,
-            &grant_esc_buf[..grant_esc_len],
-        )
-        .unwrap()
-        .push_op(
-            Opcode::CapGrant,
-            0,
-            Status::Ok,
-            &grant_escape_buf[..grant_escape_len],
-        )
-        .unwrap();
+        w.push_op(Opcode::CapGrant, 0, Status::Ok, &grant_ok_buf[..grant_ok_len])
+            .unwrap()
+            .push_op(
+                Opcode::CapGrant,
+                0,
+                Status::Ok,
+                &grant_esc_buf[..grant_esc_len],
+            )
+            .unwrap()
+            .push_op(
+                Opcode::CapGrant,
+                0,
+                Status::Ok,
+                &grant_escape_buf[..grant_escape_len],
+            )
+            .unwrap();
         let req_len = w.finish().unwrap();
 
         let mut resp_buf = [0u8; 512];
@@ -2358,8 +1915,7 @@ mod tests {
         );
 
         // Read-only capability must be denied HashPut.
-        let ro_cap =
-            CapToken::mint(NodeId([1u8; 32]), NodeId::ANY, Rights::READ, 0, 0, "/").unwrap();
+        let ro_cap = CapToken::mint(NodeId([1u8; 32]), NodeId::ANY, Rights::READ, 0, 0, "/").unwrap();
         let mut ro_session = Session::new(ro_cap, MemNamespace::new());
         let resp_len = ro_session
             .dispatch(&req_buf[..req_len], &mut resp_buf, 0)
@@ -2455,8 +2011,8 @@ mod tests {
         shared.lock().unwrap().insert(token.signature);
         let checker = SharedRevocationList { revoked: shared };
         let other_cap = CapToken::mint(issuer, subject, Rights::READ, 0, 0, "/").unwrap();
-        let mut session2 =
-            Session::new(other_cap, MemNamespace::new()).with_revocation_checker(Box::new(checker));
+        let mut session2 = Session::new(other_cap, MemNamespace::new())
+            .with_revocation_checker(Box::new(checker));
 
         let mut w = FrameWriter::new(&mut req_buf, 21, 1, 0, 0).unwrap();
         w.push_op(Opcode::Attach, 0, Status::Ok, &attach_body)
@@ -2511,9 +2067,7 @@ mod tests {
             .push_op(Opcode::Walk, 0, Status::Ok, &walk_missing)
             .unwrap();
         let req_len = w.finish().unwrap();
-        let resp_len = session
-            .dispatch(&req_buf[..req_len], &mut resp_buf, 0)
-            .unwrap();
+        let resp_len = session.dispatch(&req_buf[..req_len], &mut resp_buf, 0).unwrap();
         let resp = FrameView::parse_and_validate(&resp_buf[..resp_len]).unwrap();
         let ops: Vec<_> = resp.ops().collect();
         assert_eq!(ops.len(), 5);
@@ -2534,9 +2088,7 @@ mod tests {
         let mut w = FrameWriter::new(&mut req_buf, 1, 2, 0, 0).unwrap();
         w.push_op(Opcode::Read, 1, Status::Ok, &cond_req).unwrap();
         let req_len = w.finish().unwrap();
-        let resp_len = session
-            .dispatch(&req_buf[..req_len], &mut resp_buf, 0)
-            .unwrap();
+        let resp_len = session.dispatch(&req_buf[..req_len], &mut resp_buf, 0).unwrap();
         let resp = FrameView::parse_and_validate(&resp_buf[..resp_len]).unwrap();
         assert_eq!(
             Status::from_u16(resp.ops().next().unwrap().header.status),
@@ -2551,9 +2103,7 @@ mod tests {
             .push_op(Opcode::Stat, 1, Status::Ok, &[])
             .unwrap();
         let req_len = w.finish().unwrap();
-        let _ = session
-            .dispatch(&req_buf[..req_len], &mut resp_buf, 0)
-            .unwrap();
+        let _ = session.dispatch(&req_buf[..req_len], &mut resp_buf, 0).unwrap();
 
         let stats = session.stats();
         assert_eq!(stats.frames_in, 3);
