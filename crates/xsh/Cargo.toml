@@ -1,0 +1,15 @@
+[package]
+name = "xsh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "xsh: the X9 secure shell protocol. Hybrid post-quantum handshake (ML-KEM-1024 + X25519, Ed25519 + ML-DSA-87), AES-256-GCM records that survive roaming, typed terminal/RPC/X9 streams. No I/O."
+
+[dependencies]
+ml-kem = { version = "0.3.4", default-features = false }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
+sha2 = { version = "0.10", default-features = false }
+hkdf = { version = "0.12", default-features = false }
+ed25519-dalek = { workspace = true }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
