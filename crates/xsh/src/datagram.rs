@@ -107,6 +107,7 @@ const LONGEST_WAIT_MS: u64 = 8000;
 
 struct Waiting {
     number: u64,
+    more: bool,
     payload: Vec<u8>,
     sent_ms: u64,
     tries: u32,
@@ -128,13 +129,15 @@ pub struct Reliable {
     next_send: u64,
     waiting: VecDeque<Waiting>,
     next_receive: u64,
-    early: BTreeMap<u64, Vec<u8>>,
+    early: BTreeMap<u64, (bool, Vec<u8>)>,
+    /// Parts of a large payload received so far.
+    partial: Vec<u8>,
     owe_ack: bool,
 }
 
 impl Reliable {
     pub fn new(session: Session) -> Reliable {
-        Reliable { session, next_send: 0, waiting: VecDeque::new(), next_receive: 0, early: BTreeMap::new(), owe_ack: false }
+        Reliable { session, next_send: 0, waiting: VecDeque::new(), next_receive: 0, early: BTreeMap::new(), partial: Vec::new(), owe_ack: false }
     }
 
     pub fn session(&self) -> &Session {
@@ -157,11 +160,11 @@ impl Reliable {
         self.waiting.front().map_or(0, |w| now_ms.saturating_sub(w.sent_ms))
     }
 
-    fn seal(&mut self, data: Option<(u64, &[u8])>) -> Vec<u8> {
-        let mut p = Vec::with_capacity(17 + data.map_or(0, |d| d.1.len()));
-        p.push(data.is_some() as u8);
+    fn seal(&mut self, data: Option<(u64, bool, &[u8])>) -> Vec<u8> {
+        let mut p = Vec::with_capacity(17 + data.map_or(0, |d| d.2.len()));
+        p.push(data.map_or(0, |d| 1 + d.1 as u8));
         p.extend_from_slice(&self.next_receive.to_be_bytes());
-        if let Some((number, payload)) = data {
+        if let Some((number, _, payload)) = data {
             p.extend_from_slice(&number.to_be_bytes());
             p.extend_from_slice(payload);
         }
@@ -182,17 +185,23 @@ impl Reliable {
     /// also reads the network: if it waited for room it would never see the
     /// acknowledgements that make room.
     pub fn send_now(&mut self, payload: &[u8], now_ms: u64) -> Vec<u8> {
+        self.send_part(payload, false, now_ms)
+    }
+
+    /// One part of a payload too large for a datagram. Send the parts in order,
+    /// `more` true on all but the last; the other side receives them as one.
+    pub fn send_part(&mut self, payload: &[u8], more: bool, now_ms: u64) -> Vec<u8> {
         let number = self.next_send;
         self.next_send += 1;
-        self.waiting.push_back(Waiting { number, payload: payload.to_vec(), sent_ms: now_ms, tries: 1 });
-        self.seal(Some((number, payload)))
+        self.waiting.push_back(Waiting { number, more, payload: payload.to_vec(), sent_ms: now_ms, tries: 1 });
+        self.seal(Some((number, more, payload)))
     }
 
     /// Takes a datagram from the network.
     pub fn receive(&mut self, datagram: &[u8]) -> Result<Received, Error> {
         let opened = self.session.open(as_record(datagram).ok_or(Error::Malformed)?)?;
         let p = &opened.payload;
-        if p.len() < 9 || p[0] > 1 {
+        if p.len() < 9 || p[0] > 2 {
             return Err(Error::Malformed);
         }
         let acked = u64::from_be_bytes(p[1..9].try_into().expect("8 bytes"));
@@ -203,24 +212,34 @@ impl Reliable {
             self.waiting.pop_front();
         }
         let mut got = Received { payloads: Vec::new(), newest: opened.newest };
-        if p[0] == 1 {
+        if p[0] != 0 {
             if p.len() < 17 {
                 return Err(Error::Malformed);
             }
             let number = u64::from_be_bytes(p[9..17].try_into().expect("8 bytes"));
             self.owe_ack = true;
             if number == self.next_receive {
-                got.payloads.push(p[17..].to_vec());
-                self.next_receive += 1;
-                while let Some(next) = self.early.remove(&self.next_receive) {
-                    got.payloads.push(next);
-                    self.next_receive += 1;
+                self.take(p[0] == 2, &p[17..], &mut got.payloads);
+                while let Some((more, next)) = self.early.remove(&self.next_receive) {
+                    self.take(more, &next, &mut got.payloads);
                 }
             } else if number > self.next_receive && number - self.next_receive < EARLY_WINDOW {
-                self.early.entry(number).or_insert_with(|| p[17..].to_vec());
+                self.early.entry(number).or_insert_with(|| (p[0] == 2, p[17..].to_vec()));
             }
         }
         Ok(got)
+    }
+
+    /// The next payload in order: whole, or a part to join to those before it.
+    fn take(&mut self, more: bool, bytes: &[u8], out: &mut Vec<Vec<u8>>) {
+        self.next_receive += 1;
+        // A payload larger than a record may carry is dropped rather than stored.
+        if self.partial.len() + bytes.len() <= crate::record::MAX_PAYLOAD {
+            self.partial.extend_from_slice(bytes);
+        }
+        if !more {
+            out.push(core::mem::take(&mut self.partial));
+        }
     }
 
     /// Datagrams that are due: payloads not answered in time, sent again, and an
@@ -231,8 +250,8 @@ impl Reliable {
             let w = &self.waiting[i];
             let wait = (FIRST_WAIT_MS << (w.tries - 1).min(5)).min(LONGEST_WAIT_MS);
             if now_ms.saturating_sub(w.sent_ms) >= wait {
-                let (number, payload) = (w.number, w.payload.clone());
-                out.push(self.seal(Some((number, &payload))));
+                let (number, more, payload) = (w.number, w.more, w.payload.clone());
+                out.push(self.seal(Some((number, more, &payload))));
                 let w = &mut self.waiting[i];
                 w.sent_ms = now_ms;
                 w.tries += 1;

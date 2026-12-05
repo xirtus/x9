@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xsh::datagram::{padding, pieces, Assembler};
+use xsh::grant::{Grant, GrantError, Ops};
 use xsh::keys::parse_fingerprint;
 use xsh::{ClientHandshake, Fingerprint, Frame, Kind};
 
@@ -20,12 +21,19 @@ const HELP: &str = "xsh: the X9 secure shell
 
   -u               use UDP: the session survives a change of network, sleep and
                    lost packets. In a shell, Enter then ~ then . leaves at once.
+  -g FILE          present the grant in FILE: for a key the server does not list
   -p PORT          the server's port (default 9022)
   -i FILE          your identity (default ~/.xsh/identity)
   -k FINGERPRINT   the server's fingerprint, as `xshd fingerprint` prints it.
                    Without it xsh uses the one it kept from the first visit.
 
-Give your fingerprint to the server's owner to be let in.";
+Give your fingerprint to the server's owner to be let in.
+
+  xsh grant --to FINGERPRINT --out FILE [--hours N] [--ops LETTERS] [--from FILE]
+      Let another key in without touching the server. The grant is signed with
+      your identity, which the server must list in its roots file, or it hands on
+      part of a grant you hold (--from). --hours sets when it ends (default 24;
+      0 for no end). --ops (default x): x run programs, g may hand the grant on.";
 
 const STREAM: u32 = 1;
 
@@ -66,6 +74,44 @@ fn leave(raw: &mut Raw, code: i32) -> ! {
     }
     let _ = std::io::stdout().flush();
     std::process::exit(code);
+}
+
+/// `xsh grant`: writes a grant file for another key.
+fn make_grant(identity: &Path, args: &[String]) {
+    let (mut to, mut out, mut from, mut hours, mut ops) = (None, None, None, 24u64, Ops::EXEC);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |what: &str| it.next().cloned().unwrap_or_else(|| fail(format!("{arg} needs {what}")));
+        match arg.as_str() {
+            "--to" => to = Some(parse_fingerprint(&value("a fingerprint")).unwrap_or_else(|| fail("--to needs a fingerprint that starts with xsh-sha384:"))),
+            "--out" => out = Some(PathBuf::from(value("a file"))),
+            "--from" => from = Some(PathBuf::from(value("a file"))),
+            "--hours" => hours = value("a number").parse().unwrap_or_else(|_| fail("--hours needs a number")),
+            "--ops" => ops = Ops::from_letters(&value("letters")).unwrap_or_else(|| fail("--ops takes letters from rwcdsxg")),
+            other => fail(format!("xsh grant does not know `{other}`. Try xsh --help.")),
+        }
+    }
+    let (Some(to), Some(out)) = (to, out) else { fail("xsh grant needs --to FINGERPRINT and --out FILE") };
+    let me = load_identity(identity).unwrap_or_else(|e| fail(e));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let ends = if hours == 0 { 0 } else { now + hours * 3600 };
+    let mut rng = random;
+    let made = match from {
+        None => Grant::issue(&me, &to, ops, ends, "/", &mut rng),
+        Some(file) => {
+            let held = std::fs::read(&file).unwrap_or_else(|e| fail(format!("xsh: cannot read {}: {e}", file.display())));
+            let held = Grant::decode(&held).unwrap_or_else(|_| fail(format!("xsh: {} is not a grant", file.display())));
+            held.hand_on(&me, &to, ops, ends, "/", &mut rng)
+        }
+    };
+    let grant = match made {
+        Ok(g) => g,
+        Err(GrantError::MayNotDelegate) => fail("xsh: the grant you hold may not be handed on (it lacks g)."),
+        Err(GrantError::Widened) => fail("xsh: that asks for more than the grant you hold gives: more rights or a later end."),
+        Err(e) => fail(format!("xsh: could not make the grant: {e:?}")),
+    };
+    std::fs::write(&out, grant.encode()).unwrap_or_else(|e| fail(format!("xsh: cannot write {}: {e}", out.display())));
+    println!("Grant written to {}. It ends {}.", out.display(), if ends == 0 { "never".to_string() } else { format!("in {hours} hours") });
 }
 
 /// What carries the session: a TCP connection, or UDP datagrams to `peer`.
@@ -183,6 +229,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut port = PORT;
     let mut udp = false;
+    let mut grant: Option<Vec<u8>> = None;
     let mut identity = home().join("identity");
     let mut pinned: Option<Fingerprint> = None;
     let mut rest = Vec::new();
@@ -195,6 +242,7 @@ fn main() {
         let mut value = |what: &str| it.next().cloned().unwrap_or_else(|| fail(format!("{arg} needs {what}")));
         match arg.as_str() {
             "-u" => udp = true,
+            "-g" => grant = Some(std::fs::read(value("a file")).unwrap_or_else(|e| fail(format!("xsh: cannot read the grant: {e}")))),
             "-p" => port = value("a port").parse().unwrap_or_else(|_| fail("-p needs a port number")),
             "-i" => identity = PathBuf::from(value("a file")),
             "-k" => pinned = Some(parse_fingerprint(&value("a fingerprint")).unwrap_or_else(|| fail("-k needs a fingerprint that starts with xsh-sha384:"))),
@@ -213,6 +261,7 @@ fn main() {
             println!("{}", me.public().fingerprint_text());
             return;
         }
+        Some("grant") => return make_grant(&identity, &rest[1..]),
         Some("fingerprint") => {
             println!("{}", load_identity(&identity).unwrap_or_else(|e| fail(e)).public().fingerprint_text());
             return;
@@ -253,6 +302,9 @@ fn main() {
     }
     .unwrap_or_else(|e| lost(e)));
 
+    if let Some(token) = grant {
+        link.send_now(&[Frame::Delegate { stream: STREAM, token }]).unwrap_or_else(|e| lost(e));
+    }
     let interactive = command.is_empty();
     let mut raw = Raw(false);
     if interactive {

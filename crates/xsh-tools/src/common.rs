@@ -143,11 +143,15 @@ impl Link {
                 let mut guard = udp.state.lock().unwrap();
                 let now = udp.start.elapsed().as_millis() as u64;
                 if !wait || guard.0.can_send() {
-                    let datagram = guard.0.send_now(&payload, now);
+                    // Frames too large for a datagram, such as a grant, go in parts.
+                    let parts: Vec<&[u8]> = if payload.is_empty() { vec![&payload[..]] } else { payload.chunks(UDP_CHUNK + 64).collect() };
+                    let datagrams: Vec<Vec<u8>> = parts.iter().enumerate().map(|(i, part)| guard.0.send_part(part, i + 1 < parts.len(), now)).collect();
                     let peer = guard.1;
                     drop(guard);
                     // A send that fails (no route just now) is made good by the resend.
-                    let _ = udp.sock.send_to(&datagram, peer);
+                    for datagram in &datagrams {
+                        let _ = udp.sock.send_to(datagram, peer);
+                    }
                     return Ok(());
                 }
                 drop(guard);

@@ -12,6 +12,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use xsh::datagram::{as_record, pieces, Assembler, BYTES_BEFORE_ANSWER};
 use xsh::handshake::REFUSED_UNKNOWN_KEY;
+use xsh::grant::{Allowed, Grant, Ops};
 use xsh::keys::parse_fingerprint;
 use xsh::{Fingerprint, Frame, Identity, Kind, ServerHandshake, Session};
 
@@ -24,10 +25,15 @@ const HELP: &str = "xshd: the xsh server
   --listen ADDRESS:PORT       where to listen, on TCP and UDP (default 0.0.0.0:9022)
   --identity FILE             this server's identity (default ~/.xsh/server_identity)
   --authorized FILE           who may connect (default ~/.xsh/authorized)
+  --roots FILE                whose grants are honoured (default ~/.xsh/roots)
 
 The authorized file holds one client fingerprint per line, as `xsh fingerprint`
 prints it on the client, with an optional note after it. A client gets a shell as
-the user xshd runs as.";
+the user xshd runs as.
+
+The roots file holds fingerprints the same way. A key that is not authorized may
+then come in with a grant made by one of them (`xsh grant`): permission for one
+key, until a set time, that needs no change on the server.";
 
 /// A running program on one stream.
 struct Running {
@@ -36,9 +42,14 @@ struct Running {
     killer: Box<dyn FnMut() + Send>,
 }
 
+/// The fingerprints in a file: one at the start of each line, a note after it.
+fn fingerprints(file: &Path) -> Vec<Fingerprint> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    text.lines().filter_map(|l| parse_fingerprint(l.split_whitespace().next()?)).collect()
+}
+
 fn allowed(file: &Path, who: &Fingerprint) -> bool {
-    let Ok(text) = std::fs::read_to_string(file) else { return false };
-    text.lines().filter_map(|l| parse_fingerprint(l.split_whitespace().next()?)).any(|fp| &fp == who)
+    fingerprints(file).contains(who)
 }
 
 fn pump(mut from: impl Read, link: &Link, stream: u32, lane: u8) {
@@ -103,9 +114,15 @@ fn run_terminal(link: &Arc<Link>, stream: u32, term: &str, cols: u16, rows: u16)
 }
 
 /// The programs one session runs, and what its frames do to them.
-#[derive(Default)]
 struct Streams {
     running: HashMap<u32, Running>,
+    /// The client's key, and whether the authorized file lists it.
+    who: Fingerprint,
+    listed: bool,
+    /// Keys trusted to issue grants.
+    roots: Vec<Fingerprint>,
+    /// Grants the client presented, by the stream they are for.
+    grants: HashMap<u32, Allowed>,
 }
 
 impl Drop for Streams {
@@ -116,14 +133,47 @@ impl Drop for Streams {
     }
 }
 
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 impl Streams {
+    fn new(who: Fingerprint, listed: bool, roots: Vec<Fingerprint>) -> Streams {
+        Streams { running: HashMap::new(), who, listed, roots, grants: HashMap::new() }
+    }
+
+    /// A listed key may run anything. Any other key needs a grant, presented for
+    /// this stream, that allows running programs on the whole system.
+    fn may_run(&self, stream: u32) -> Result<(), String> {
+        if self.listed {
+            return Ok(());
+        }
+        match self.grants.get(&stream) {
+            Some(grant) if grant.allows("/", Ops::EXEC, now()) => Ok(()),
+            Some(_) => Err("your grant does not allow running programs here, or it has ended".to_string()),
+            None => Err("this key needs a grant to open a stream".to_string()),
+        }
+    }
+
     /// Acts on one frame. False when the client said goodbye.
     fn handle(&mut self, frame: Frame, link: &Arc<Link>) -> std::io::Result<bool> {
+        let allowed = match &frame {
+            Frame::Open { stream, .. } => self.may_run(*stream),
+            _ => Ok(()),
+        };
         let running = &mut self.running;
         match frame {
+            Frame::Delegate { stream, token } => {
+                match Grant::decode(&token).and_then(|g| g.verify(&self.roots, &self.who, now())) {
+                    Ok(grant) => drop(self.grants.insert(stream, grant)),
+                    Err(e) => eprintln!("xshd: a grant was not accepted: {e:?}"),
+                }
+            }
             Frame::Open { stream, kind, arg, cols, rows } => {
                 let started = if stream % 2 == 0 || running.contains_key(&stream) {
                     Err("stream number is not free".to_string())
+                } else if let Err(why) = allowed {
+                    Err(why)
                 } else {
                     match kind {
                         Kind::Command => run_command(link, stream, &arg),
@@ -174,7 +224,7 @@ impl Streams {
     }
 }
 
-fn serve(mut sock: TcpStream, me: &Identity, authorized: &Path) -> Result<(), String> {
+fn serve(mut sock: TcpStream, me: &Identity, authorized: &Path, roots: &Path) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let proto = |e: xsh::Error| e.to_string();
     let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
@@ -187,7 +237,11 @@ fn serve(mut sock: TcpStream, me: &Identity, authorized: &Path) -> Result<(), St
     write_message(&mut sock, &m2).map_err(io)?;
     let m3 = read_message(&mut sock, 16 * 1024).map_err(io)?;
     let client = hs.auth(&m3).map_err(proto)?;
-    if !allowed(authorized, &client.fingerprint()) {
+    let listed = allowed(authorized, &client.fingerprint());
+    let roots = fingerprints(roots);
+    // With roots set, a key that is not listed may still come in: it can do
+    // nothing until it presents a grant one of the roots stands behind.
+    if !listed && roots.is_empty() {
         write_message(&mut sock, &hs.refuse(REFUSED_UNKNOWN_KEY)).map_err(io)?;
         return Err(format!("refused {}: not in {}", client.fingerprint_text(), authorized.display()));
     }
@@ -197,7 +251,7 @@ fn serve(mut sock: TcpStream, me: &Identity, authorized: &Path) -> Result<(), St
     eprintln!("xshd: {peer} is {}", client.fingerprint_text());
 
     let link = Arc::new(Link::new(session, &sock).map_err(io)?);
-    let mut streams = Streams::default();
+    let mut streams = Streams::new(client.fingerprint(), listed, roots);
     let result = (|| -> Result<(), String> {
         loop {
             let Ok(frames) = link.receive(&mut sock) else { return Ok(()) };
@@ -240,8 +294,7 @@ struct Greeting {
 }
 
 /// One UDP session: its frames arrive here from the socket's reader.
-fn session_udp(link: Arc<Link>, datagrams: mpsc::Receiver<(Vec<u8>, SocketAddr)>, who: String) {
-    let mut streams = Streams::default();
+fn session_udp(link: Arc<Link>, datagrams: mpsc::Receiver<(Vec<u8>, SocketAddr)>, who: String, mut streams: Streams) {
     let mut heard = Instant::now();
     'session: loop {
         match datagrams.recv_timeout(Duration::from_millis(20)) {
@@ -266,7 +319,7 @@ fn session_udp(link: Arc<Link>, datagrams: mpsc::Receiver<(Vec<u8>, SocketAddr)>
     eprintln!("xshd: {who} left");
 }
 
-fn serve_udp(sock: UdpSocket, me: Arc<Identity>, authorized: PathBuf) {
+fn serve_udp(sock: UdpSocket, me: Arc<Identity>, authorized: PathBuf, roots: PathBuf) {
     let mut greetings: HashMap<SocketAddr, Greeting> = HashMap::new();
     let mut sessions: HashMap<[u8; 16], mpsc::Sender<(Vec<u8>, SocketAddr)>> = HashMap::new();
     let mut rng = random;
@@ -330,7 +383,8 @@ fn serve_udp(sock: UdpSocket, me: Arc<Identity>, authorized: PathBuf) {
                 let _ = m2;
                 let Some(mut hs) = hs.take() else { continue };
                 let m4 = match hs.auth(&m3) {
-                    Ok(client) if allowed(&authorized, &client.fingerprint()) => {
+                    Ok(client) if allowed(&authorized, &client.fingerprint()) || !fingerprints(&roots).is_empty() => {
+                        let streams = Streams::new(client.fingerprint(), allowed(&authorized, &client.fingerprint()), fingerprints(&roots));
                         let (m4, session) = hs.welcome(&mut rng);
                         let id = *session.id();
                         let who = format!("{} (UDP)", client.fingerprint_text());
@@ -339,7 +393,7 @@ fn serve_udp(sock: UdpSocket, me: Arc<Identity>, authorized: PathBuf) {
                                 let (tx, rx) = mpsc::channel();
                                 sessions.insert(id, tx);
                                 eprintln!("xshd: {from} is {who}");
-                                std::thread::spawn(move || session_udp(Arc::new(link), rx, who));
+                                std::thread::spawn(move || session_udp(Arc::new(link), rx, who, streams));
                                 m4
                             }
                             Err(_) => continue,
@@ -375,6 +429,7 @@ fn main() {
     let mut listen = format!("0.0.0.0:{PORT}");
     let mut identity = home().join("server_identity");
     let mut authorized = home().join("authorized");
+    let mut roots = home().join("roots");
     let mut action = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -383,6 +438,7 @@ fn main() {
             "--listen" => listen = value("an address"),
             "--identity" => identity = PathBuf::from(value("a file")),
             "--authorized" => authorized = PathBuf::from(value("a file")),
+            "--roots" => roots = PathBuf::from(value("a file")),
             "keygen" | "fingerprint" => action = Some(arg.clone()),
             "-h" | "--help" | "help" => {
                 println!("{HELP}");
@@ -412,15 +468,15 @@ fn main() {
     // The same address serves xsh over UDP, which is what lets a client roam.
     match UdpSocket::bind(listener.local_addr().map(|a| a.to_string()).unwrap_or_default()) {
         Ok(udp) => {
-            let (me, authorized) = (me.clone(), authorized.clone());
-            std::thread::spawn(move || serve_udp(udp, me, authorized));
+            let (me, authorized, roots) = (me.clone(), authorized.clone(), roots.clone());
+            std::thread::spawn(move || serve_udp(udp, me, authorized, roots));
         }
         Err(e) => eprintln!("xshd: no UDP on this address ({e}); serving TCP only"),
     }
     for sock in listener.incoming().flatten() {
-        let (me, authorized) = (me.clone(), authorized.clone());
+        let (me, authorized, roots) = (me.clone(), authorized.clone(), roots.clone());
         std::thread::spawn(move || {
-            if let Err(e) = serve(sock, &me, &authorized) {
+            if let Err(e) = serve(sock, &me, &authorized, &roots) {
                 eprintln!("xshd: {e}");
             }
         });
