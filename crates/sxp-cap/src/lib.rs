@@ -492,7 +492,8 @@ mod tests {
             }
         );
 
-        let hash_uri = "hash://blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+        let hash_uri =
+            "hash://blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
         let parsed = SxpUri::parse(hash_uri).unwrap();
         match parsed {
             SxpUri::Hash { digest } => {
@@ -530,7 +531,9 @@ mod tests {
         let narrowed = root
             .attenuate(agent, Rights::READ, 900, "/gpu0/temp")
             .unwrap();
-        assert!(narrowed.authorize("/gpu0/temp", Rights::READ, 5, 800).is_ok());
+        assert!(narrowed
+            .authorize("/gpu0/temp", Rights::READ, 5, 800)
+            .is_ok());
         assert_eq!(
             narrowed.authorize("/gpu0/queue", Rights::READ, 5, 800),
             Err(CapError::PathEscape)
@@ -696,7 +699,8 @@ mod tests {
             "x9://node",
             "x://node/a/b",
         ];
-        let alphabet: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789:/.-_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let alphabet: &[u8] =
+            b"abcdefghijklmnopqrstuvwxyz0123456789:/.-_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
         let mut rng = Xorshift64(0x4341_505F_4655_5A5A);
         let mut buf = [0u8; 256];
@@ -770,7 +774,11 @@ mod tests {
     #[test]
     fn ops_letters_round_trip_and_refuse_typos() {
         let r = Rights::from_ops("rwcd").unwrap();
-        assert!(r.contains(Rights::CREATE) && r.contains(Rights::DELETE) && !r.contains(Rights::DELEGATE));
+        assert!(
+            r.contains(Rights::CREATE)
+                && r.contains(Rights::DELETE)
+                && !r.contains(Rights::DELEGATE)
+        );
         let mut buf = [0u8; 7];
         assert_eq!(r.to_ops(&mut buf), "rwcd");
         assert_eq!(Rights::ALL.to_ops(&mut buf), "rwcdsxg");
@@ -778,5 +786,4 @@ mod tests {
         assert_eq!(Rights::from_ops("rr"), None);
         assert_eq!(Rights::from_ops("rwX"), None);
     }
-
 }

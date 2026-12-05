@@ -79,7 +79,10 @@ impl<'a> CreateReq<'a> {
     }
     pub fn decode(src: &'a [u8]) -> Result<Self, WireError> {
         let kind = *src.first().ok_or(WireError::TruncatedPayload)?;
-        Ok(Self { kind, name: name_at(src, 1, src.len() - 1)? })
+        Ok(Self {
+            kind,
+            name: name_at(src, 1, src.len() - 1)?,
+        })
     }
 }
 
@@ -100,7 +103,9 @@ impl<'a> UnlinkReq<'a> {
         Ok(self.name.len())
     }
     pub fn decode(src: &'a [u8]) -> Result<Self, WireError> {
-        Ok(Self { name: name_at(src, 0, src.len())? })
+        Ok(Self {
+            name: name_at(src, 0, src.len())?,
+        })
     }
 }
 
@@ -147,7 +152,12 @@ impl<'a> RenameReq<'a> {
         let from = name_at(src, Self::HEADER_LEN, from_len)?;
         let rest = Self::HEADER_LEN + from_len;
         let to = name_at(src, rest, src.len() - rest)?;
-        Ok(Self { to_dir_fid, flags, from, to })
+        Ok(Self {
+            to_dir_fid,
+            flags,
+            from,
+            to,
+        })
     }
 }
 
@@ -168,7 +178,10 @@ impl ListReq {
         Ok(8)
     }
     pub fn decode(src: &[u8]) -> Result<Self, WireError> {
-        Ok(Self { start: u32_at(src, 0)?, max_entries: u32_at(src, 4)? })
+        Ok(Self {
+            start: u32_at(src, 0)?,
+            max_entries: u32_at(src, 4)?,
+        })
     }
 }
 
@@ -203,7 +216,15 @@ impl<'a> DirEntry<'a> {
         let mtime = u64_at(src, 9)?;
         let n = u16_at(src, 17)? as usize;
         let name = name_at(src, Self::HEADER_LEN, n)?;
-        Ok((Self { kind, size, mtime, name }, Self::HEADER_LEN + n))
+        Ok((
+            Self {
+                kind,
+                size,
+                mtime,
+                name,
+            },
+            Self::HEADER_LEN + n,
+        ))
     }
 }
 
@@ -273,7 +294,10 @@ impl StageOpenResp {
         Ok(12)
     }
     pub fn decode(src: &[u8]) -> Result<Self, WireError> {
-        Ok(Self { stage_id: u32_at(src, 0)?, have: u64_at(src, 4)? })
+        Ok(Self {
+            stage_id: u32_at(src, 0)?,
+            have: u64_at(src, 4)?,
+        })
     }
 }
 
@@ -299,7 +323,10 @@ impl<'a> StageChunkReq<'a> {
         Ok(len)
     }
     pub fn decode(src: &'a [u8]) -> Result<Self, WireError> {
-        Ok(Self { offset: u64_at(src, 0)?, data: &src[8..] })
+        Ok(Self {
+            offset: u64_at(src, 0)?,
+            data: &src[8..],
+        })
     }
 }
 
@@ -326,23 +353,44 @@ mod tests {
     #[test]
     fn round_trips() {
         let mut buf = [0u8; 512];
-        let c = CreateReq { kind: node_kind::DIR, name: "albums" };
+        let c = CreateReq {
+            kind: node_kind::DIR,
+            name: "albums",
+        };
         let n = c.encode(&mut buf).unwrap();
         assert_eq!(CreateReq::decode(&buf[..n]).unwrap(), c);
 
-        let r = RenameReq { to_dir_fid: 7, flags: rename_flags::REPLACE, from: "a.tmp", to: "a.txt" };
+        let r = RenameReq {
+            to_dir_fid: 7,
+            flags: rename_flags::REPLACE,
+            from: "a.tmp",
+            to: "a.txt",
+        };
         let n = r.encode(&mut buf).unwrap();
         assert_eq!(RenameReq::decode(&buf[..n]).unwrap(), r);
 
-        let s = StageOpenReq { digest: [3; 32], size: 1 << 40, flags: 1, name: "big.iso" };
+        let s = StageOpenReq {
+            digest: [3; 32],
+            size: 1 << 40,
+            flags: 1,
+            name: "big.iso",
+        };
         let n = s.encode(&mut buf).unwrap();
         assert_eq!(StageOpenReq::decode(&buf[..n]).unwrap(), s);
 
-        let e = DirEntry { kind: node_kind::FILE, size: 42, mtime: 1_700_000_000, name: "x" };
+        let e = DirEntry {
+            kind: node_kind::FILE,
+            size: 42,
+            mtime: 1_700_000_000,
+            name: "x",
+        };
         let n = e.encode(&mut buf).unwrap();
         assert_eq!(DirEntry::decode(&buf[..n]).unwrap(), (e, n));
 
-        let k = StageChunkReq { offset: 9, data: b"abc" };
+        let k = StageChunkReq {
+            offset: 9,
+            data: b"abc",
+        };
         let n = k.encode(&mut buf).unwrap();
         assert_eq!(StageChunkReq::decode(&buf[..n]).unwrap(), k);
     }
@@ -350,7 +398,12 @@ mod tests {
     #[test]
     fn truncated_bodies_are_errors_not_panics() {
         let mut buf = [0u8; 64];
-        let r = RenameReq { to_dir_fid: 1, flags: 0, from: "abcdef", to: "g" };
+        let r = RenameReq {
+            to_dir_fid: 1,
+            flags: 0,
+            from: "abcdef",
+            to: "g",
+        };
         let n = r.encode(&mut buf).unwrap();
         for cut in 0..n {
             let _ = RenameReq::decode(&buf[..cut]);

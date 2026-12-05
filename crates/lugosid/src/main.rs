@@ -4,6 +4,9 @@
 //! 1. Encrypted UDP + `Noise_IK_25519_ChaChaPoly_BLAKE2s` (`--udp-bind`)
 //! 2. Raw binary SXP WebSocket gateway (`--ws-bind`) with 1 Hz `FLAG_STREAM_PUSH`
 
+mod share_dir;
+use share_dir::ShareDir;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -17,9 +20,7 @@ use clap::Parser;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
-use sxp_blob::{
-    format_hash_uri, parse_hash_uri, verify_blob, BlobAssembler, Chunk, DiskBlobStore,
-};
+use sxp_blob::{format_hash_uri, parse_hash_uri, verify_blob, BlobAssembler, Chunk, DiskBlobStore};
 use sxp_cap::{CapToken, NodeId, Rights};
 use sxp_crdt::{CrdtDelta, CursorPresence, PresenceState, TextCrdt};
 use sxp_drive::{format_cap_uri, mint_share_cap, DriveMount};
@@ -30,7 +31,9 @@ use sxp_ns::{
 use sxp_transport::discovery::{spawn_discovery, PeerBeacon, DEFAULT_MAX_SKEW_SECS};
 use sxp_transport::gossip::{decode_and_verify_peer_table, encode_peer_table, PeerEntry};
 use sxp_transport::ratelimit::RateLimiter;
-use sxp_transport::{encode_hex, parse_pubkey_hex, Keypair, PushHandle, SxpUdpClient, SxpUdpServer};
+use sxp_transport::{
+    encode_hex, parse_pubkey_hex, Keypair, PushHandle, SxpUdpClient, SxpUdpServer,
+};
 use sxp_ui::{style, UiBuilder, UiKind, NO_NODE};
 use sxp_wasm::{run_edge_wasm, WasmError, DEFAULT_EDGE_FUEL_LIMIT};
 use sxp_wire::payload::{ReadReq, WalkReq};
@@ -577,6 +580,11 @@ struct Cli {
     /// Serve a local directory read-only under /site (with auto-generated SXUI /site/ui/index)
     #[arg(long, value_name = "PATH")]
     serve_dir: Option<PathBuf>,
+
+    /// Share a local directory read/write under /share: list, create, rename, delete and
+    /// atomic BLAKE3-verified uploads, for sessions whose cap token grants `ops=rwcd`.
+    #[arg(long, value_name = "PATH")]
+    share_dir: Option<PathBuf>,
 }
 
 /// Parsed `--mount <name>=<addr>:<pubkey_hex>` remote peer specification.
@@ -653,7 +661,14 @@ fn format_blobs_have(store: &DiskBlobStore) -> String {
     store
         .list()
         .into_iter()
-        .map(|m| format!("{} {} {}", encode_hex(&m.root_hash), m.total_len, m.chunk_count))
+        .map(|m| {
+            format!(
+                "{} {} {}",
+                encode_hex(&m.root_hash),
+                m.total_len,
+                m.chunk_count
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -755,9 +770,8 @@ impl NodeState {
     ) -> Self {
         let now = now_unix_secs();
         let node_id = NodeId::from_verifying_key(&signing_key.verifying_key());
-        let owner_drive_cap =
-            CapToken::mint(node_id, node_id, Rights::ALL, 0, 0, "/drive")
-                .expect("owner drive cap must be valid");
+        let owner_drive_cap = CapToken::mint(node_id, node_id, Rights::ALL, 0, 0, "/drive")
+            .expect("owner drive cap must be valid");
 
         // Pre-seed P2P Drive with sample files
         let mut drive = DriveMount::new();
@@ -782,7 +796,12 @@ impl NodeState {
             "text/markdown",
             now,
         );
-        drive.put_file("/photos/nebula.svg", NEBULA_SVG.as_bytes(), "image/svg+xml", now);
+        drive.put_file(
+            "/photos/nebula.svg",
+            NEBULA_SVG.as_bytes(),
+            "image/svg+xml",
+            now,
+        );
 
         // Pre-seed Live Collaborative Docs CRDT & presence
         let mut doc = TextCrdt::new(1);
@@ -856,8 +875,10 @@ impl NodeState {
         );
         mem.insert(
             "/metaspace/xirtus/presence",
-            format!("xirtus@origin (#a855f7) | {node_name}@gateway (#38bdf8) | gpu0@mesh (#22c55e)")
-                .into_bytes(),
+            format!(
+                "xirtus@origin (#a855f7) | {node_name}@gateway (#38bdf8) | gpu0@mesh (#22c55e)"
+            )
+            .into_bytes(),
         );
         mem.insert(
             "/metaspace/xirtus/scene",
@@ -938,7 +959,14 @@ impl NodeState {
         } else {
             active
                 .into_iter()
-                .map(|c| format!("{}@{} (#{:06x})", c.name, c.cursor, c.color_rgb & 0x00ff_ffff))
+                .map(|c| {
+                    format!(
+                        "{}@{} (#{:06x})",
+                        c.name,
+                        c.cursor,
+                        c.color_rgb & 0x00ff_ffff
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(" | ")
         };
@@ -1059,11 +1087,17 @@ impl Namespace for SharedNamespace {
                 None => format!(
                     "infer#{count}: processed {} bytes (\"{}\")",
                     data.len(),
-                    if prompt.is_empty() { "<empty>" } else { &prompt }
+                    if prompt.is_empty() {
+                        "<empty>"
+                    } else {
+                        &prompt
+                    }
                 ),
             };
             if let Ok(mut state) = self.inner.write() {
-                state.mem.insert("/actions/infer/out", out.as_bytes().to_vec());
+                state
+                    .mem
+                    .insert("/actions/infer/out", out.as_bytes().to_vec());
                 state.mem.insert(
                     "/gpu0/queue",
                     format!("completed ({count} total jobs)").into_bytes(),
@@ -1129,7 +1163,9 @@ impl Namespace for SharedNamespace {
                 },
             };
             if let Ok(mut state) = self.inner.write() {
-                state.mem.insert("/actions/wasm/out", out.as_bytes().to_vec());
+                state
+                    .mem
+                    .insert("/actions/wasm/out", out.as_bytes().to_vec());
                 state.push_stream_event(format!("[wasm] {out}"));
             }
             return Ok(written);
@@ -1195,7 +1231,9 @@ impl Namespace for SharedNamespace {
                 let count = state.ping_count;
                 let ts = now_unix_secs();
                 let msg = format!("pong #{count} @ {ts}");
-                state.mem.insert("/actions/infer/out", msg.as_bytes().to_vec());
+                state
+                    .mem
+                    .insert("/actions/infer/out", msg.as_bytes().to_vec());
                 state.push_stream_event(format!("[action] /actions/ping -> {msg}"));
             }
             "/actions/benchmark" => {
@@ -1213,7 +1251,9 @@ impl Namespace for SharedNamespace {
                     "blake3 1MiB in {ms:.2}ms ({mb_s:.0} MiB/s) digest={}..",
                     &digest.to_hex()[..16]
                 );
-                state.mem.insert("/actions/infer/out", msg.as_bytes().to_vec());
+                state
+                    .mem
+                    .insert("/actions/infer/out", msg.as_bytes().to_vec());
                 state.push_stream_event(format!("[bench] {msg}"));
             }
             "/actions/drive_share" => {
@@ -1530,13 +1570,8 @@ impl RemotePeerNamespace {
                             let _ = reply.send(res);
                         }
                         RemoteOp::Exists { path, reply } => {
-                            let res = rt.block_on(remote_exists(
-                                &mut client,
-                                addr,
-                                pubkey,
-                                seq,
-                                &path,
-                            ));
+                            let res =
+                                rt.block_on(remote_exists(&mut client, addr, pubkey, seq, &path));
                             let _ = reply.send(res);
                         }
                     }
@@ -1844,8 +1879,8 @@ fn infer_mime_for_file(path: &Path, header: &[u8]) -> MimeType {
             "md" | "markdown" => return MimeType::Markdown,
             "sxui" => return MimeType::Sxui,
             "txt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "html" | "htm" | "css" | "toml"
-            | "yaml" | "yml" | "xml" | "svg" | "csv" | "sh" | "py" | "c" | "h" | "cpp"
-            | "go" | "log" => return MimeType::Utf8,
+            | "yaml" | "yml" | "xml" | "svg" | "csv" | "sh" | "py" | "c" | "h" | "cpp" | "go"
+            | "log" => return MimeType::Utf8,
             _ => {}
         }
     }
@@ -1907,9 +1942,7 @@ impl ReadOnlyDirNamespace {
     }
 
     fn has_traversal(path: &str) -> bool {
-        path.contains('\0')
-            || path.contains('\\')
-            || path.split('/').any(|seg| seg == "..")
+        path.contains('\0') || path.contains('\\') || path.split('/').any(|seg| seg == "..")
     }
 
     fn mount_root_path(&self) -> String {
@@ -2014,7 +2047,9 @@ impl ReadOnlyDirNamespace {
                     let rel_unix: String = rel
                         .components()
                         .filter_map(|c| match c {
-                            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                            std::path::Component::Normal(s) => {
+                                Some(s.to_string_lossy().into_owned())
+                            }
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -2270,6 +2305,7 @@ struct DynamicNamespace {
     local: SharedNamespace,
     peers: PeerMountRegistry,
     serve_dir: Option<ReadOnlyDirNamespace>,
+    share: Option<ShareDir>,
 }
 
 impl DynamicNamespace {
@@ -2278,6 +2314,26 @@ impl DynamicNamespace {
             local,
             peers,
             serve_dir: None,
+            share: None,
+        }
+    }
+
+    fn with_share(mut self, share: Option<ShareDir>) -> Self {
+        self.share = share;
+        self
+    }
+
+    /// The share, if `path` is under /share and one is configured.
+    fn share_for(&self, path: &str) -> Option<&ShareDir> {
+        ShareDir::is_share_path(&normalize_simple(path))
+            .then_some(self.share.as_ref())
+            .flatten()
+    }
+    fn share_for_mut(&mut self, path: &str) -> Option<&mut ShareDir> {
+        if ShareDir::is_share_path(&normalize_simple(path)) {
+            self.share.as_mut()
+        } else {
+            None
         }
     }
 
@@ -2304,6 +2360,9 @@ impl DynamicNamespace {
 
 impl Namespace for DynamicNamespace {
     fn read(&self, path: &str, offset: usize, max_len: usize) -> Result<Vec<u8>, NsError> {
+        if let Some(d) = self.share_for(path) {
+            return d.read(path, offset, max_len);
+        }
         let norm = normalize_simple(path);
         if Self::is_site_path(&norm) {
             if let Some(ref dir) = self.serve_dir {
@@ -2331,6 +2390,9 @@ impl Namespace for DynamicNamespace {
     }
 
     fn write(&mut self, path: &str, data: &[u8]) -> Result<usize, NsError> {
+        if let Some(d) = self.share_for_mut(path) {
+            return d.write(path, data);
+        }
         let norm = normalize_simple(path);
         if Self::is_site_path(&norm) {
             if let Some(ref mut dir) = self.serve_dir {
@@ -2344,6 +2406,9 @@ impl Namespace for DynamicNamespace {
     }
 
     fn exists(&self, path: &str) -> bool {
+        if let Some(d) = self.share_for(path) {
+            return d.exists(path);
+        }
         let norm = normalize_simple(path);
         if Self::is_site_path(&norm) {
             if let Some(ref dir) = self.serve_dir {
@@ -2357,6 +2422,9 @@ impl Namespace for DynamicNamespace {
     }
 
     fn list(&self, prefix: &str) -> Vec<String> {
+        if let Some(d) = self.share_for(prefix) {
+            return d.list(prefix);
+        }
         let norm = normalize_simple(prefix);
         if Self::is_site_path(&norm) {
             if let Some(ref dir) = self.serve_dir {
@@ -2389,6 +2457,9 @@ impl Namespace for DynamicNamespace {
     }
 
     fn stat(&self, path: &str) -> Result<NodeStat, NsError> {
+        if let Some(d) = self.share_for(path) {
+            return d.stat(path);
+        }
         let norm = normalize_simple(path);
         if Self::is_site_path(&norm) {
             if let Some(ref dir) = self.serve_dir {
@@ -2400,15 +2471,91 @@ impl Namespace for DynamicNamespace {
         }
         self.local.stat(&norm)
     }
+
+    // Writable operations exist only under /share; everything else stays as it was.
+    fn create(&mut self, path: &str, dir: bool) -> Result<(), NsError> {
+        self.share_for_mut(path)
+            .ok_or(NsError::Unsupported)?
+            .create(path, dir)
+    }
+    fn unlink(&mut self, path: &str) -> Result<(), NsError> {
+        self.share_for_mut(path)
+            .ok_or(NsError::Unsupported)?
+            .unlink(path)
+    }
+    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), NsError> {
+        if self.share_for(to).is_none() {
+            return Err(NsError::Unsupported);
+        }
+        self.share_for_mut(from)
+            .ok_or(NsError::Unsupported)?
+            .rename(from, to, replace)
+    }
+    fn list_dir(&self, path: &str) -> Result<Vec<sxp_ns::DirListing>, NsError> {
+        match self.share_for(path) {
+            Some(d) => d.list_dir(path),
+            None => {
+                // Default derivation over this namespace's flat listing.
+                let dir = normalize_simple(path);
+                let mut out: BTreeMap<String, sxp_ns::DirListing> = BTreeMap::new();
+                for full in self.list(&dir) {
+                    let rest = if dir == "/" {
+                        full.trim_start_matches('/')
+                    } else {
+                        match full.strip_prefix(dir.as_str()) {
+                            Some(r) => r.trim_start_matches('/'),
+                            None => continue,
+                        }
+                    };
+                    let Some(name) = rest.split('/').next().filter(|n| !n.is_empty()) else {
+                        continue;
+                    };
+                    let is_dir = rest.contains('/');
+                    out.entry(name.to_string()).or_insert(sxp_ns::DirListing {
+                        name: name.to_string(),
+                        kind: if is_dir { 1 } else { 0 },
+                        size: 0,
+                        mtime: 0,
+                    });
+                }
+                Ok(out.into_values().collect())
+            }
+        }
+    }
+    fn stage_len(&self, key: &str) -> Result<u64, NsError> {
+        self.share
+            .as_ref()
+            .ok_or(NsError::Unsupported)?
+            .stage_len(key)
+    }
+    fn stage_append(&mut self, key: &str, data: &[u8]) -> Result<u64, NsError> {
+        self.share
+            .as_mut()
+            .ok_or(NsError::Unsupported)?
+            .stage_append(key, data)
+    }
+    fn stage_read(&self, key: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, NsError> {
+        self.share
+            .as_ref()
+            .ok_or(NsError::Unsupported)?
+            .stage_read(key, offset, max_len)
+    }
+    fn stage_commit(&mut self, key: &str, path: &str, replace: bool) -> Result<(), NsError> {
+        self.share_for_mut(path)
+            .ok_or(NsError::Unsupported)?
+            .stage_commit(key, path, replace)
+    }
+    fn stage_abort(&mut self, key: &str) -> Result<(), NsError> {
+        self.share
+            .as_mut()
+            .ok_or(NsError::Unsupported)?
+            .stage_abort(key)
+    }
 }
 
 /// Mount (or update) a remote peer into the shared registry and update `/net/peers` and `/_ls`.
 /// Returns `true` if a new mount or endpoint change was applied.
-fn mount_remote_peer(
-    peers: &PeerMountRegistry,
-    ns: &SharedNamespace,
-    spec: MountSpec,
-) -> bool {
+fn mount_remote_peer(peers: &PeerMountRegistry, ns: &SharedNamespace, spec: MountSpec) -> bool {
     if spec.name.is_empty()
         || spec.name.contains('/')
         || spec.name == "peers"
@@ -2595,7 +2742,14 @@ fn build_metaspace_ui(node_name: &str, seeded: &SeededBlobs) -> Vec<u8> {
     );
 
     let nav = ui.add(root, UiKind::StackH, 0, "Navigation", "", 0);
-    ui.add(nav, UiKind::Link, style::BORDER, "Node Home", "xp://local", 0);
+    ui.add(
+        nav,
+        UiKind::Link,
+        style::BORDER,
+        "Node Home",
+        "xp://local",
+        0,
+    );
     ui.add(
         nav,
         UiKind::Link,
@@ -2697,7 +2851,14 @@ fn build_drive_ui(node_name: &str) -> Vec<u8> {
     );
 
     let nav = ui.add(root, UiKind::StackH, 0, "Navigation", "", 0);
-    ui.add(nav, UiKind::Link, style::BORDER, "Node Home", "xp://local", 0);
+    ui.add(
+        nav,
+        UiKind::Link,
+        style::BORDER,
+        "Node Home",
+        "xp://local",
+        0,
+    );
     ui.add(
         nav,
         UiKind::Link,
@@ -2776,7 +2937,14 @@ fn build_docs_ui(node_name: &str) -> Vec<u8> {
     );
 
     let nav = ui.add(root, UiKind::StackH, 0, "Navigation", "", 0);
-    ui.add(nav, UiKind::Link, style::BORDER, "Node Home", "xp://local", 0);
+    ui.add(
+        nav,
+        UiKind::Link,
+        style::BORDER,
+        "Node Home",
+        "xp://local",
+        0,
+    );
     ui.add(
         nav,
         UiKind::Link,
@@ -2847,7 +3015,14 @@ fn build_wasm_applet_ui(seeded: &SeededBlobs) -> Vec<u8> {
     );
 
     let nav = ui.add(root, UiKind::StackH, 0, "Navigation", "", 0);
-    ui.add(nav, UiKind::Link, style::BORDER, "Node Home", "xp://local", 0);
+    ui.add(
+        nav,
+        UiKind::Link,
+        style::BORDER,
+        "Node Home",
+        "xp://local",
+        0,
+    );
     ui.add(
         nav,
         UiKind::Link,
@@ -3055,7 +3230,12 @@ fn probe_macos_metal_gpu() -> Option<(String, String)> {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
         .map(|bytes| format!("{}GiB", bytes / (1024 * 1024 * 1024)))
         .unwrap_or_else(|| "unknown".to_string());
     let temp_str = "42.0C".to_string();
@@ -3160,9 +3340,7 @@ fn try_ollama_infer(base_url: &str, prompt: &str) -> Option<String> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     let escaped = json_escape_str(prompt);
-    let body = format!(
-        "{{\"model\":\"llama3.2\",\"prompt\":\"{escaped}\",\"stream\":false}}"
-    );
+    let body = format!("{{\"model\":\"llama3.2\",\"prompt\":\"{escaped}\",\"stream\":false}}");
     let req = format!(
         "POST /api/generate HTTP/1.1\r\n\
          Host: {host_port}\r\n\
@@ -3208,14 +3386,16 @@ fn sample_host_metrics(tick: u64) -> HostMetrics {
 fn read_loadavg() -> Option<f64> {
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("sysctl").args(["-n", "vm.loadavg"]).output().ok()?;
+        let out = Command::new("sysctl")
+            .args(["-n", "vm.loadavg"])
+            .output()
+            .ok()?;
         if !out.status.success() {
             return None;
         }
         let s = String::from_utf8_lossy(&out.stdout);
         // Format: "{ 1.23 1.45 1.67 }"
-        s.split_whitespace()
-            .find_map(|tok| tok.parse::<f64>().ok())
+        s.split_whitespace().find_map(|tok| tok.parse::<f64>().ok())
     }
     #[cfg(target_os = "linux")]
     {
@@ -3231,7 +3411,10 @@ fn read_loadavg() -> Option<f64> {
 fn read_memory_summary() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+        let out = Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
         if !out.status.success() {
             return None;
         }
@@ -3271,6 +3454,7 @@ struct SessionDeps {
     ns: SharedNamespace,
     peers: PeerMountRegistry,
     serve_dir: Option<ReadOnlyDirNamespace>,
+    share: Option<ShareDir>,
     blobs: Arc<RwLock<DiskBlobStore>>,
     blob_writer: StreamingDiskBlobWriter,
     revocations: SharedRevocationList,
@@ -3351,10 +3535,12 @@ fn dispatch_with_compression(
 }
 
 fn make_session(deps: &SessionDeps) -> Session<DynamicNamespace> {
+    // Sessions start without create/delete: changing /share always takes a signed
+    // token (Attach) that grants them, even on an open node.
     let initial_rights = if deps.strict_caps {
         Rights::READ.union(Rights::STREAM)
     } else {
-        Rights::ALL
+        Rights(Rights::ALL.0 & !(Rights::CREATE.0 | Rights::DELETE.0))
     };
     let cap = CapToken::mint(deps.node_id, NodeId::ANY, initial_rights, 0, 0, "/")
         .expect("root cap token must be valid");
@@ -3363,7 +3549,8 @@ fn make_session(deps: &SessionDeps) -> Session<DynamicNamespace> {
         ns: deps.ns.clone(),
     };
     let dyn_ns = DynamicNamespace::new(deps.ns.clone(), Arc::clone(&deps.peers))
-        .with_serve_dir(deps.serve_dir.clone());
+        .with_serve_dir(deps.serve_dir.clone())
+        .with_share(deps.share.clone());
     let mut session = Session::new(cap, dyn_ns);
     session.set_blob_provider(Box::new(provider));
     session.set_blob_writer(Box::new(deps.blob_writer.clone()));
@@ -3483,17 +3670,14 @@ fn spawn_udp_push_loop(
                 let Ok(data) = ns.read(&path, 0, 16 * 1024) else {
                     continue;
                 };
-                let Ok(mut w) = FrameWriter::new(
-                    &mut raw_buf,
-                    0,
-                    push_seq,
-                    0,
-                    flags::STREAM_PUSH,
-                ) else {
+                let Ok(mut w) = FrameWriter::new(&mut raw_buf, 0, push_seq, 0, flags::STREAM_PUSH)
+                else {
                     continue;
                 };
                 push_seq = push_seq.wrapping_add(1);
-                if w.push_op(Opcode::StreamData, fid, Status::Ok, &data).is_err() {
+                if w.push_op(Opcode::StreamData, fid, Status::Ok, &data)
+                    .is_err()
+                {
                     continue;
                 }
                 let Ok(raw_len) = w.finish() else {
@@ -3647,10 +3831,7 @@ async fn handle_http_bridge_conn(
             return;
         };
         let canonical_hex = encode_hex(&digest);
-        let blob_bytes = blobs
-            .read()
-            .ok()
-            .and_then(|store| store.get(&digest).ok());
+        let blob_bytes = blobs.read().ok().and_then(|store| store.get(&digest).ok());
         let Some(bytes) = blob_bytes else {
             write_http_response(
                 &mut stream,
@@ -3738,6 +3919,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(dir) => Some(ReadOnlyDirNamespace::new(dir, "/site", "xp://local/site")?),
         None => None,
     };
+    let share = match cli.share_dir.as_deref() {
+        Some(dir) => Some(ShareDir::new(dir)?),
+        None => None,
+    };
 
     let mut mount_specs = Vec::with_capacity(cli.mounts.len());
     for raw in &cli.mounts {
@@ -3754,7 +3939,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peers: PeerMountRegistry = Arc::new(RwLock::new(
         mount_specs
             .iter()
-            .map(|spec| (spec.name.clone(), (spec.clone(), RemotePeerNamespace::new(spec))))
+            .map(|spec| {
+                (
+                    spec.name.clone(),
+                    (spec.clone(), RemotePeerNamespace::new(spec)),
+                )
+            })
             .collect(),
     ));
     let revocations = SharedRevocationList::new();
@@ -3902,8 +4092,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     };
 
-                    let verified =
-                        decode_and_verify_peer_table(&bytes, now_unix_secs(), DEFAULT_MAX_SKEW_SECS);
+                    let verified = decode_and_verify_peer_table(
+                        &bytes,
+                        now_unix_secs(),
+                        DEFAULT_MAX_SKEW_SECS,
+                    );
                     for mut entry in verified {
                         if entry.beacon.node_id == self_node_id {
                             continue;
@@ -4002,6 +4195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ns: ns.clone(),
         peers: Arc::clone(&peers),
         serve_dir: serve_dir.clone(),
+        share: share.clone(),
         blobs: Arc::clone(&blobs),
         blob_writer,
         revocations,
@@ -4091,8 +4285,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Optional read-only HTTP/1.1 -> X9 bridge task
     if let Some(http_listener) = http_bridge_listener {
-        let http_ns = DynamicNamespace::new(ns.clone(), Arc::clone(&peers))
-            .with_serve_dir(serve_dir.clone());
+        let http_ns =
+            DynamicNamespace::new(ns.clone(), Arc::clone(&peers)).with_serve_dir(serve_dir.clone());
         let http_blobs = Arc::clone(&blobs);
         tokio::spawn(async move {
             loop {
@@ -4174,6 +4368,7 @@ mod tests {
             ns,
             peers,
             serve_dir: None,
+            share: None,
             blobs: store,
             blob_writer,
             revocations,
@@ -4260,7 +4455,8 @@ mod tests {
     fn docs_manifesto_ops_updates_crdt_text_and_snapshot() {
         let mut ns = test_namespace();
 
-        let initial_text = String::from_utf8(ns.read("/docs/manifesto/text", 0, 8192).unwrap()).unwrap();
+        let initial_text =
+            String::from_utf8(ns.read("/docs/manifesto/text", 0, 8192).unwrap()).unwrap();
         let initial_snap =
             String::from_utf8(ns.read("/docs/manifesto/snapshot", 0, 256).unwrap()).unwrap();
         assert!(initial_text.contains("SXP / SexOS Manifesto"));
@@ -4587,8 +4783,8 @@ mod tests {
         assert!(!mount_remote_peer(&peers_a, &ns_a, spec));
 
         // 1. /net/peers and /_ls expose mounted peer
-        let peers = String::from_utf8(session_a.namespace.read("/net/peers", 0, 256).unwrap())
-            .unwrap();
+        let peers =
+            String::from_utf8(session_a.namespace.read("/net/peers", 0, 256).unwrap()).unwrap();
         assert_eq!(peers, "beau-5090");
 
         let root_ls =
@@ -4598,9 +4794,13 @@ mod tests {
 
         // 2. Transparent remote read via /net/beau-5090/gpu0/temp
         assert!(session_a.namespace.exists("/net/beau-5090/gpu0/temp"));
-        let temp =
-            String::from_utf8(session_a.namespace.read("/net/beau-5090/gpu0/temp", 0, 64).unwrap())
-                .unwrap();
+        let temp = String::from_utf8(
+            session_a
+                .namespace
+                .read("/net/beau-5090/gpu0/temp", 0, 64)
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(temp, "67.5C");
 
         // 3. Transparent remote write + read back via /net/beau-5090/actions/ping
@@ -4742,12 +4942,21 @@ mod tests {
             true,
         );
         let mut strict_session = make_session(&strict_deps);
-        assert_eq!(strict_session.cap.rights, Rights::READ.union(Rights::STREAM));
+        assert_eq!(
+            strict_session.cap.rights,
+            Rights::READ.union(Rights::STREAM)
+        );
 
         // Mint a signed CapToken with READ|WRITE on "/"
-        let mut token =
-            CapToken::mint(node_id, NodeId::ANY, Rights::ALL, 0, now_unix_secs() + 3600, "/")
-                .unwrap();
+        let mut token = CapToken::mint(
+            node_id,
+            NodeId::ANY,
+            Rights::ALL,
+            0,
+            now_unix_secs() + 3600,
+            "/",
+        )
+        .unwrap();
         token.sign(&signing_key);
         let token_bytes = token.to_bytes();
 
@@ -4815,7 +5024,10 @@ mod tests {
 
         // Raw 64-byte signature also works and invalid input is rejected
         ns.write("/sys/revoke", &[0xABu8; 64]).unwrap();
-        assert_eq!(ns.write("/sys/revoke", b"not-a-sig"), Err(NsError::InvalidBody));
+        assert_eq!(
+            ns.write("/sys/revoke", b"not-a-sig"),
+            Err(NsError::InvalidBody)
+        );
 
         let status_text = String::from_utf8(ns.read("/sys/revoke", 0, 64).unwrap()).unwrap();
         assert_eq!(status_text, "2 revoked");
@@ -4883,7 +5095,10 @@ mod tests {
             }
         }
         assert!(saw_wasm, "missing UiKind::WasmApp bound to {expected_uri}");
-        assert!(saw_cpu_metric, "missing CPU Metric bound to live://local/telemetry/cpu");
+        assert!(
+            saw_cpu_metric,
+            "missing CPU Metric bound to live://local/telemetry/cpu"
+        );
         assert!(saw_ping_btn, "missing Button bound to /actions/ping");
 
         // /ui/index dashboard links to xp://local/apps/wasm
@@ -4894,7 +5109,10 @@ mod tests {
             UiKind::from_u8(n.kind) == Some(UiKind::Link)
                 && dash_view.binding(&n) == "xp://local/apps/wasm"
         });
-        assert!(has_wasm_link, "dashboard missing link to xp://local/apps/wasm");
+        assert!(
+            has_wasm_link,
+            "dashboard missing link to xp://local/apps/wasm"
+        );
 
         // Validate and execute the generated WASM binary in V8 (Node.js) when available
         let wasm_hex = encode_hex(&wasm_bytes);
@@ -5183,12 +5401,23 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
         assert!(r4.ends_with("\r\n\r\nimmutable-http-bridge-blob-payload"));
 
         // 5. Missing path -> 404 Not Found
-        let r5 = send_raw_http(addr, "GET /does/not/exist HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        let r5 = send_raw_http(
+            addr,
+            "GET /does/not/exist HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
         assert!(r5.starts_with("HTTP/1.1 404 Not Found\r\n"), "r5={r5}");
 
         // 6. Non-GET method -> 405 Method Not Allowed
-        let r6 = send_raw_http(addr, "POST /actions/ping HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert!(r6.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "r6={r6}");
+        let r6 = send_raw_http(
+            addr,
+            "POST /actions/ping HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r6.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "r6={r6}"
+        );
 
         server_task.abort();
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -5226,8 +5455,7 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
         let raw = ns.read("/net/gossip", 0, 65536).unwrap();
         assert_eq!(&raw[0..4], &sxp_transport::gossip::GOSSIP_MAGIC);
 
-        let decoded =
-            decode_and_verify_peer_table(&raw, now_unix_secs(), DEFAULT_MAX_SKEW_SECS);
+        let decoded = decode_and_verify_peer_table(&raw, now_unix_secs(), DEFAULT_MAX_SKEW_SECS);
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].beacon.name, "unit");
         assert_eq!(decoded[0].beacon.noise_pubkey, self_noise);
@@ -5264,10 +5492,18 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
         assert!(ns.exists("/blobs/have"));
         let initial_have = String::from_utf8(ns.read("/blobs/have", 0, 16384).unwrap()).unwrap();
         let lines: Vec<&str> = initial_have.lines().collect();
-        assert_eq!(lines.len(), 3, "expected 3 seeded blobs in /blobs/have: {initial_have}");
+        assert_eq!(
+            lines.len(),
+            3,
+            "expected 3 seeded blobs in /blobs/have: {initial_have}"
+        );
         for line in &lines {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            assert_eq!(parts.len(), 3, "expected '<hex> <len> <chunks>', got '{line}'");
+            assert_eq!(
+                parts.len(),
+                3,
+                "expected '<hex> <len> <chunks>', got '{line}'"
+            );
             assert_eq!(parts[0].len(), 64);
             assert!(parts[1].parse::<usize>().unwrap() > 0);
             assert!(parts[2].parse::<u32>().unwrap() >= 1);
@@ -5326,7 +5562,10 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
 
         // Ollama JSON helper sanity check
         assert_eq!(
-            extract_json_string_field(r#"{"model":"llama3.2","response":"hello \"x9\"\nworld"}"#, "response"),
+            extract_json_string_field(
+                r#"{"model":"llama3.2","response":"hello \"x9\"\nworld"}"#,
+                "response"
+            ),
             Some("hello \"x9\"\nworld".to_string())
         );
     }
@@ -5353,7 +5592,11 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
         fs::write(root.join("sub/pic.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
         fs::write(root.join("raw.bin"), b"\xff\xfe\xfd\x00").unwrap();
         fs::write(root.join(".git/HEAD"), b"ref: refs/heads/main").unwrap();
-        fs::write(root.join("node_modules/pkg/index.js"), b"module.exports = 1;").unwrap();
+        fs::write(
+            root.join("node_modules/pkg/index.js"),
+            b"module.exports = 1;",
+        )
+        .unwrap();
         fs::write(root.join("target/debug/out"), b"build").unwrap();
 
         #[cfg(unix)]
@@ -5361,8 +5604,7 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
             let _ = std::os::unix::fs::symlink(&outside, root.join("escape_link.txt"));
         }
 
-        let mut dir_ns =
-            ReadOnlyDirNamespace::new(&root, "/site", "xp://local/site").unwrap();
+        let mut dir_ns = ReadOnlyDirNamespace::new(&root, "/site", "xp://local/site").unwrap();
 
         // 1. Byte-range read(offset, max_len)
         let slice = dir_ns.read("/site/README.md", 11, 10).unwrap();
@@ -5399,7 +5641,10 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
         );
 
         // 3. Writes strictly rejected
-        assert_eq!(dir_ns.write("/site/README.md", b"nope"), Err(NsError::ReadOnly));
+        assert_eq!(
+            dir_ns.write("/site/README.md", b"nope"),
+            Err(NsError::ReadOnly)
+        );
 
         // 4. Listing skips .git, node_modules, target and includes /site/ui/index
         let listed = dir_ns.list("/site");
@@ -5426,7 +5671,10 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
                 assert!(view.label(&n).contains("README.md"));
             }
         }
-        assert!(found_readme_link, "SXUI index must link to xp://local/site/README.md");
+        assert!(
+            found_readme_link,
+            "SXUI index must link to xp://local/site/README.md"
+        );
 
         // 6. Strict traversal & symlink escape rejection
         assert_eq!(
@@ -5511,7 +5759,10 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
             let mut s = store.write().unwrap();
             let m1 = s.put(&wasm_double_plus_one).unwrap();
             let m2 = s.put(&wasm_loop).unwrap();
-            (format_hash_uri(&m1.root_hash), format_hash_uri(&m2.root_hash))
+            (
+                format_hash_uri(&m1.root_hash),
+                format_hash_uri(&m2.root_hash),
+            )
         };
 
         let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
@@ -5535,9 +5786,18 @@ console.log(JSON.stringify({ wasmBytes: bytes.length, written, bigWritten, nonZe
         ns.write("/actions/wasm", format!("{ok_uri} 20").as_bytes())
             .unwrap();
         let out = String::from_utf8(ns.read("/actions/wasm/out", 0, 512).unwrap()).unwrap();
-        assert!(out.starts_with("ok | hash="), "unexpected wasm output: {out}");
-        assert!(out.contains("| result=41 |"), "expected result=41, got: {out}");
-        assert!(out.contains("| fuel_used="), "expected fuel_used, got: {out}");
+        assert!(
+            out.starts_with("ok | hash="),
+            "unexpected wasm output: {out}"
+        );
+        assert!(
+            out.contains("| result=41 |"),
+            "expected result=41, got: {out}"
+        );
+        assert!(
+            out.contains("| fuel_used="),
+            "expected fuel_used, got: {out}"
+        );
 
         // 2. Infinite loop WASM module -> killed cleanly by fuel meter
         ns.write("/actions/wasm", loop_uri.as_bytes()).unwrap();
