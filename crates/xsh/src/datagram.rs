@@ -22,6 +22,18 @@ pub const PIECE_BYTES: usize = 1200;
 pub const MAX_PIECES: usize = 16;
 
 /// Cuts handshake message number `message` (1 to 4) into datagrams.
+/// A datagram that carries nothing. A client sends some with message 1 so that it
+/// has sent at least a third of what the server will answer with: a server that
+/// answers only then cannot be used to flood someone else's address.
+pub fn padding() -> Vec<u8> {
+    let mut d = alloc::vec![0u8; 4 + PIECE_BYTES];
+    d[3] = 1;
+    d
+}
+
+/// What a server must have received from an address before it sends message 2.
+pub const BYTES_BEFORE_ANSWER: usize = 3200;
+
 pub fn pieces(message: u8, bytes: &[u8]) -> Vec<Vec<u8>> {
     let parts: Vec<&[u8]> = bytes.chunks(PIECE_BYTES).collect();
     assert!(!parts.is_empty() && parts.len() <= MAX_PIECES, "not an xsh handshake message");
@@ -163,10 +175,17 @@ impl Reliable {
         if !self.can_send() {
             return None;
         }
+        Some(self.send_now(payload, now_ms))
+    }
+
+    /// Like `send` but never refused. For small control frames from the code that
+    /// also reads the network: if it waited for room it would never see the
+    /// acknowledgements that make room.
+    pub fn send_now(&mut self, payload: &[u8], now_ms: u64) -> Vec<u8> {
         let number = self.next_send;
         self.next_send += 1;
         self.waiting.push_back(Waiting { number, payload: payload.to_vec(), sent_ms: now_ms, tries: 1 });
-        Some(self.seal(Some((number, payload))))
+        self.seal(Some((number, payload)))
     }
 
     /// Takes a datagram from the network.

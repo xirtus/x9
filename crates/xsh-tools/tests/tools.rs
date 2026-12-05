@@ -149,3 +149,80 @@ fn opens_a_shell_on_a_terminal_and_remembers_the_server() {
     let out = xsh(&b.dir).args(["-p", &b.port, "127.0.0.1", "echo", "again"]).stdin(Stdio::null()).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "again\n");
 }
+
+#[test]
+fn udp_runs_a_command_and_turns_strangers_away() {
+    let b = bench("udp");
+    let out = xsh(&b.dir).args(["-u", "-p", &b.port, "-k", &b.server_key, "127.0.0.1", "echo", "over", "udp;", "exit", "5"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "over udp\n", "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(5));
+    let other = b.dir.join("stranger");
+    line_of(xsh(&other).arg("keygen").output().unwrap());
+    let out = xsh(&other).args(["-u", "-p", &b.port, "-k", &b.server_key, "127.0.0.1", "echo", "in"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(255));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not know your key"));
+}
+
+/// Stands between client and server on UDP. It loses one datagram in six each
+/// way, and half-way through it starts sending to the server from another port:
+/// to the server that is the client having moved to another network.
+fn bad_network(server_port: u16) -> u16 {
+    use std::net::UdpSocket;
+    let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = front.local_addr().unwrap().port();
+    let server = std::net::SocketAddr::from(([127, 0, 0, 1], server_port));
+    std::thread::spawn(move || {
+        let backs = [UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap()];
+        for s in backs.iter().chain([&front]) {
+            s.set_nonblocking(true).unwrap();
+        }
+        let (mut client, mut count, mut buf) = (None, 0u32, [0u8; 65536]);
+        let mut chance = 0x9e3779b97f4a7c15u64;
+        let mut lost = move || {
+            chance ^= chance << 13;
+            chance ^= chance >> 7;
+            chance ^= chance << 17;
+            chance % 6 == 0
+        };
+        loop {
+            let mut idle = true;
+            let back = &backs[(count >= 400) as usize];
+            if let Ok((n, from)) = front.recv_from(&mut buf) {
+                idle = false;
+                client = Some(from);
+                count += 1;
+                if !lost() {
+                    let _ = back.send_to(&buf[..n], server);
+                }
+            }
+            for b in &backs {
+                if let Ok((n, _)) = b.recv_from(&mut buf) {
+                    idle = false;
+                    if let (Some(c), false) = (client, lost()) {
+                        let _ = front.send_to(&buf[..n], c);
+                    }
+                }
+            }
+            if idle {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    });
+    port
+}
+
+#[test]
+fn udp_survives_lost_datagrams_and_a_change_of_address() {
+    let b = bench("roam");
+    let through = bad_network(b.port.parse().unwrap()).to_string();
+    let data: Vec<u8> = (0..400_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+    let mut child = xsh(&b.dir).args(["-u", "-p", &through, "-k", &b.server_key, "127.0.0.1", "cat"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let sent = data.clone();
+    let writer = std::thread::spawn(move || stdin.write_all(&sent).unwrap());
+    let mut back = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut back).unwrap();
+    writer.join().unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(back == data, "{} bytes came back of {}", back.len(), data.len());
+}

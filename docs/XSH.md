@@ -67,8 +67,25 @@ client                                                         server
   1 unknown key, 2 busy.
 
 A handshake is about 16 KB in all. On a stream transport each message is sent with a
-4-byte length in front. A datagram transport has to split messages 2 and 3; that
-framing belongs to the transport.
+4-byte length in front.
+
+## Over datagrams (UDP)
+
+Every datagram starts with one byte: 0 for a piece of a handshake message, 1 for a
+record (`xsh::datagram`).
+
+* **Pieces.** `0 | message (1) | index (1) | count (1) | up to 1,200 bytes`. A message
+  has at most 16 pieces. Whoever is waiting for an answer sends its message again.
+* **No flooding by proxy.** Message 2 is far larger than message 1, so a server could
+  be used to flood a forged address. The client therefore sends padding datagrams
+  with message 1, and the server answers only once it has received 3,200 bytes from
+  that address, a third of its answer.
+* **Dependable delivery.** Inside each record: `kind (1) | next number expected from
+  you (8)`, then for data `number (8) | frames`. Payloads are sent again, with waits
+  doubling from 250 ms to 8 s, until acknowledged, and handed up once, in order.
+* **Roaming.** The server sends to the address the newest valid record came from. A
+  client on a new network keeps sending and the session follows; when idle it pings
+  every 15 seconds so the server always knows where it is.
 
 ## Records
 
@@ -123,7 +140,7 @@ and expires, good only for what that stream needs.
 ## The tools
 
 `crates/xsh-tools` builds `xsh` (client) and `xshd` (server) for Linux, macOS and
-Windows. They carry xsh over TCP, port 9022 by default.
+Windows. `xshd` listens on TCP and UDP, port 9022 by default.
 
 ```text
 server$ xshd keygen                 # prints the server's fingerprint
@@ -132,23 +149,25 @@ server$ echo "xsh-sha384:... alice's laptop" >> ~/.xsh/authorized
 server$ xshd
 client$ xsh server.example          # a shell
 client$ xsh server.example uname -a # one command, with its output and exit status
+client$ xsh -u server.example       # over UDP: survives a change of network and sleep
 ```
 
 The first visit shows the server's fingerprint and asks before anything about the
 client is sent; after a yes it is kept in `~/.xsh/known_servers`, and a server that
 later shows another identity is refused. Scripts pass the fingerprint with `-k`.
 Keys live in `~/.xsh` (or `XSH_HOME`). A client gets a shell as the user `xshd` runs
-as.
+as. In a shell, Enter then `~` then `.` leaves at once.
 
 ## Status
 
 Done: the protocol core with tests (handshake, tamper checks, records, replay, rekey,
-frames); `xsh` and `xshd` over TCP with terminals, commands, window resizing, exit
-status and key pinning, tested end to end on Linux.
+frames, pieces, dependable delivery over a network that loses, repeats and shuffles);
+`xsh` and `xshd` over TCP and UDP with terminals, commands, window resizing, exit
+status and key pinning, tested end to end on Linux, including a UDP session through
+a network that loses one datagram in six and changes the client's address half-way.
 
-Not yet: the tools have not been run on macOS or Windows; a UDP transport with
-roaming and resend (the record layer is ready for it, the TCP tools do not roam);
-X9 streams wired to `sxp-ns`; capability tokens signed with Ed25519 + ML-DSA-87 and
-the Delegate frame's use; shell marks from a shell that sends them; per-stream credit
-(TCP's own back-pressure stands in); an independent security review before anyone
-relies on it.
+Not yet: the tools have not been run on macOS or Windows; no congestion control over
+UDP beyond a fixed window of 256 payloads; X9 streams wired to `sxp-ns`; capability
+tokens signed with Ed25519 + ML-DSA-87 and the Delegate frame's use; shell marks from
+a shell that sends them; per-stream credit; an independent security review before
+anyone relies on it.
